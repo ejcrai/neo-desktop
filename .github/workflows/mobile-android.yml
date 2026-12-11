@@ -16,6 +16,11 @@ on:
           - both
           - aab
           - apk
+      release_tag:
+        description: "Attach the APK to this existing release (e.g. v10.8.0); empty = none"
+        required: false
+        default: ""
+        type: string
   push:
     tags:
       - "mobile-v*"
@@ -43,10 +48,10 @@ jobs:
           distribution: temurin
           java-version: "17"
 
-      - name: Setup Android SDK & NDK (API 35)
+      - name: Setup Android SDK & NDK (compile API 36, target API 35)
         uses: android-actions/setup-android@v3
         with:
-          packages: "platforms;android-35 build-tools;35.0.0 platform-tools ndk;27.2.12479018"
+          packages: "platforms;android-36 platforms;android-35 build-tools;36.0.0 build-tools;35.0.0 platform-tools ndk;27.2.12479018"
 
       - name: Configure ANDROID_HOME & NDK_HOME
         run: |
@@ -86,7 +91,7 @@ jobs:
           import pathlib, re
           g = pathlib.Path("src-tauri/gen/android/app/build.gradle.kts")
           txt = g.read_text(encoding="utf-8")
-          txt = re.sub(r"compileSdk\s*=\s*\d+", "compileSdk = 35", txt)
+          txt = re.sub(r"compileSdk\s*=\s*\d+", "compileSdk = 36", txt)   # tauri-plugin-dialog/fs need API 36 to compile
           txt = re.sub(r"targetSdk\s*=\s*\d+", "targetSdk = 35", txt)
           txt = re.sub(r"minSdk\s*=\s*\d+", "minSdk = 26", txt)
           if "ANDROID_KEYSTORE_PATH" not in txt:
@@ -136,7 +141,7 @@ jobs:
           ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
           ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
           ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
-          ANDROID_VERSION_NAME: ${{ startsWith(github.ref_name, 'v') && github.ref_name || '' }}
+          ANDROID_VERSION_NAME: ${{ inputs.release_tag || (startsWith(github.ref_name, 'v') && github.ref_name || '') }}
         run: |
           if [ -n "${ANDROID_VERSION_NAME:-}" ]; then
             export ANDROID_VERSION_NAME="${ANDROID_VERSION_NAME#v}"
@@ -171,10 +176,11 @@ jobs:
             mobile/src-tauri/gen/android/app/build/outputs/apk/arm64/debug/*.apk
           if-no-files-found: warn
 
-      - name: Attach NEO-Mobile-android.apk to the desktop release (tags v*)
-        if: startsWith(github.ref, 'refs/tags/v')
+      - name: Attach NEO-Mobile-android.apk to the desktop release (tags v*, or the release named on a manual run)
+        if: startsWith(github.ref, 'refs/tags/v') || inputs.release_tag != ''
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REL: ${{ inputs.release_tag || github.ref_name }}
         run: |
           set -eu
           APK=$(ls mobile/src-tauri/gen/android/app/build/outputs/apk/*/release/*.apk mobile/src-tauri/gen/android/app/build/outputs/apk/release/*.apk \
@@ -182,7 +188,7 @@ jobs:
           test -n "$APK"
           cp "$APK" NEO-Mobile-android.apk
           for i in 1 2 3 4 5 6 7 8 9 10; do
-            gh release view "$GITHUB_REF_NAME" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1 && break
+            gh release view "$REL" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1 && break
             sleep 30            # the desktop workflow creates the release; wait for it
           done
-          gh release upload "$GITHUB_REF_NAME" -R "$GITHUB_REPOSITORY" --clobber NEO-Mobile-android.apk
+          gh release upload "$REL" -R "$GITHUB_REPOSITORY" --clobber NEO-Mobile-android.apk

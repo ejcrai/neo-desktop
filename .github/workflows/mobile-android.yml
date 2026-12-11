@@ -94,6 +94,8 @@ jobs:
           txt = re.sub(r"compileSdk\s*=\s*\d+", "compileSdk = 36", txt)   # tauri-plugin-dialog/fs need API 36 to compile
           txt = re.sub(r"targetSdk\s*=\s*\d+", "targetSdk = 35", txt)
           txt = re.sub(r"minSdk\s*=\s*\d+", "minSdk = 26", txt)
+          if "core-splashscreen" not in txt:          # MainActivity installs the splash screen
+              txt = re.sub(r"\ndependencies\s*\{", "\ndependencies {\n    implementation(\"androidx.core:core-splashscreen:1.0.1\")", txt, count=1)
           if "ANDROID_KEYSTORE_PATH" not in txt:
               signing_block = """
           signingConfigs {

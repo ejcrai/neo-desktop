@@ -45,7 +45,7 @@ jobs:
         with:
           workspaces: "desktop/src-tauri -> target"
 
-      - name: Build and publish (installers + latest.json)
+      - name: Build and publish NEO Desktop (installers + latest.json)
         uses: tauri-apps/tauri-action@v0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -55,26 +55,114 @@ jobs:
           projectPath: desktop/src-tauri
           tagName: v__VERSION__
           releaseName: "NEO Desktop v__VERSION__"
-          releaseBody: "NEO Desktop para Windows, macOS y Linux."
+          releaseBody: "NEO Desktop y NEO Browser para Windows, macOS y Linux."
           releaseDraft: false
           prerelease: false
           includeUpdaterJson: true
           args: ${{ matrix.args }}
 
+      - name: Build and publish NEO Browser (installers + signed updater artifacts)
+        uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          NEO_APP_PROFILE: browser
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        with:
+          projectPath: desktop/src-tauri
+          tagName: v__VERSION__
+          releaseName: "NEO Desktop v__VERSION__"
+          releaseBody: "NEO Desktop y NEO Browser para Windows, macOS y Linux."
+          releaseDraft: false
+          prerelease: false
+          includeUpdaterJson: false
+          args: --config ${{ github.workspace }}/desktop/src-tauri/tauri.browser.conf.json ${{ matrix.args }}
+
+      - name: Collect NEO Browser updater signature metadata
+        shell: python
+        env:
+          RUNNER_PLATFORM: ${{ matrix.platform }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          import glob, json, os, pathlib
+          root = pathlib.Path("desktop/src-tauri")
+          conf = json.loads((root / "tauri.browser.conf.json").read_text(encoding="utf-8"))
+          ver = conf["version"]
+          tag = f"v{ver}"
+          repo = os.environ["GH_REPO"]
+          plat = os.environ["RUNNER_PLATFORM"]
+          sigs = list((root / "target").rglob("*.sig"))
+          # Filter to NEO Browser bundles
+          browser_sigs = [s for s in sigs if "browser" in s.name.lower()]
+          entries = {}
+          for sig_path in browser_sigs:
+              artifact = sig_path.with_suffix("")
+              if not artifact.exists():
+                  continue
+              sig_text = sig_path.read_text(encoding="utf-8").strip()
+              url = f"https://github.com/{repo}/releases/download/{tag}/{artifact.name}"
+              if plat == "windows-latest" and artifact.name.endswith(".exe"):
+                  entries["windows-x86_64"] = {"url": url, "signature": sig_text}
+              elif plat == "macos-latest" and artifact.name.endswith(".app.tar.gz"):
+                  entries["darwin-aarch64"] = {"url": url, "signature": sig_text}
+                  entries["darwin-x86_64"] = {"url": url, "signature": sig_text}
+              elif plat == "ubuntu-22.04" and artifact.name.endswith(".AppImage"):
+                  entries["linux-x86_64"] = {"url": url, "signature": sig_text}
+          out_dir = pathlib.Path("browser-manifest-part")
+          out_dir.mkdir(exist_ok=True)
+          (out_dir / f"browser-{plat}.json").write_text(
+              json.dumps({"version": ver, "tag": tag, "platforms": entries}, indent=2),
+              encoding="utf-8",
+          )
+
+      - name: Upload NEO Browser manifest fragment
+        uses: actions/upload-artifact@v4
+        with:
+          name: browser-manifest-${{ matrix.platform }}
+          path: browser-manifest-part/browser-${{ matrix.platform }}.json
+
   stable-names:
     needs: build-tauri
     runs-on: ubuntu-22.04
     steps:
-      - name: Same installers under the fixed names the download route uses
+      - uses: actions/download-artifact@v4
+        with:
+          path: browser-manifests
+          pattern: browser-manifest-*
+          merge-multiple: true
+
+      - name: Publish latest-browser.json and stable-named installers
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -eu
           TAG=$(gh release list -R "$GITHUB_REPOSITORY" --limit 1 --json tagName --jq '.[0].tagName')
+          python3 - "$TAG" << 'PY'
+          import datetime, glob, json, pathlib, sys
+          tag = sys.argv[1]
+          platforms = {}
+          ver = tag.lstrip("v")
+          for p in sorted(glob.glob("browser-manifests/browser-*.json")):
+              data = json.loads(pathlib.Path(p).read_text(encoding="utf-8"))
+              ver = data.get("version") or ver
+              platforms.update(data.get("platforms") or {})
+          manifest = {
+              "version": ver,
+              "notes": f"NEO Browser v{ver}",
+              "pub_date": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+              "platforms": platforms,
+          }
+          pathlib.Path("latest-browser.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+          PY
+          gh release upload "$TAG" -R "$GITHUB_REPOSITORY" --clobber latest-browser.json
           mkdir -p out && cd out
           gh release download "$TAG" -R "$GITHUB_REPOSITORY" --pattern '*-setup.exe' --pattern '*.dmg' --pattern '*.AppImage' --pattern '*.deb'
-          cp "$(ls *-setup.exe | head -1)" NEO-Desktop-Setup-x64.exe
-          cp "$(ls *.dmg | head -1)" NEO-Desktop-universal.dmg
-          cp "$(ls *.AppImage | head -1)" NEO-Desktop-x86_64.AppImage
-          cp "$(ls *.deb | head -1)" NEO-Desktop-amd64.deb
-          gh release upload "$TAG" -R "$GITHUB_REPOSITORY" --clobber NEO-Desktop-Setup-x64.exe NEO-Desktop-universal.dmg NEO-Desktop-x86_64.AppImage NEO-Desktop-amd64.deb
+          cp "$(ls NEO_*setup.exe | head -1)" NEO-Desktop-Setup-x64.exe || cp "$(ls *-setup.exe | head -1)" NEO-Desktop-Setup-x64.exe
+          cp "$(ls NEO_*.dmg | head -1)" NEO-Desktop-universal.dmg || cp "$(ls *.dmg | head -1)" NEO-Desktop-universal.dmg
+          cp "$(ls NEO_*.AppImage | head -1)" NEO-Desktop-x86_64.AppImage || cp "$(ls *.AppImage | head -1)" NEO-Desktop-x86_64.AppImage
+          cp "$(ls NEO_*.deb | head -1)" NEO-Desktop-amd64.deb || cp "$(ls *.deb | head -1)" NEO-Desktop-amd64.deb
+          if ls *Browser*-setup.exe >/dev/null 2>&1; then cp "$(ls *Browser*-setup.exe | head -1)" NEO-Browser-Setup-x64.exe; fi
+          if ls *Browser*.dmg >/dev/null 2>&1; then cp "$(ls *Browser*.dmg | head -1)" NEO-Browser-universal.dmg; fi
+          if ls *Browser*.AppImage >/dev/null 2>&1; then cp "$(ls *Browser*.AppImage | head -1)" NEO-Browser-x86_64.AppImage; fi
+          if ls *Browser*.deb >/dev/null 2>&1; then cp "$(ls *Browser*.deb | head -1)" NEO-Browser-amd64.deb; fi
+          gh release upload "$TAG" -R "$GITHUB_REPOSITORY" --clobber NEO-*.exe NEO-*.dmg NEO-*.AppImage NEO-*.deb

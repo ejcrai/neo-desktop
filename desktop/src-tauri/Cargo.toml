@@ -1,6 +1,6 @@
 [package]
 name = "neo-desktop"
-version = "10.3.1"
+version = "10.8.0"
 description = "NEO Desktop — Arnés Local & Cloud (Tauri v2)"
 authors = ["Eduardo Castellano"]
 edition = "2021"
@@ -13,12 +13,12 @@ crate-type = ["staticlib", "cdylib", "rlib"]
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
-tauri = { version = "2", features = ["tray-icon"] }
+tauri = { version = "2", features = ["tray-icon", "unstable"] }   # unstable: multi-webview (Navegador NEO)
 tauri-plugin-single-instance = "2"
 tauri-plugin-dialog = "2"
 tauri-plugin-notification = "2"
 tauri-plugin-shell = "2"
-tauri-plugin-updater = "2"
+tauri-plugin-updater = { version = "2", default-features = false, features = ["native-tls", "system-proxy", "zip"] }   # Etapa 4: TLS del sistema (sin ring), igual que reqwest
 tauri-plugin-process = "2"
 keyring = { version = "3", features = ["apple-native", "windows-native", "sync-secret-service"] }
 serde = { version = "1", features = ["derive"] }

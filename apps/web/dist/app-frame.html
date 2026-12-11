@@ -1,0 +1,39 @@
+<!doctype html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; font-src data:; frame-src about:; form-action 'none'">
+<title>App NEO</title>
+<style>html,body{margin:0;height:100%;background:#0d0a08}iframe{border:0;width:100%;height:100%;display:block}</style>
+</head>
+<body>
+<script>
+// Ola 2.1 (B11) · Marco de Apps NEO en su ORIGEN PROPIO (p. ej. https://apps.<dominio>). NEO le pasa el documento de la App por mensaje;
+// esta página lo corre dentro de un marco aislado (sandbox sin allow-same-origin: origen opaco) y solo reenvía a NEO los pedidos
+// {neo:"app_action"} de la App. Nunca tiene la sesión de NEO: vive en otro origen, sin red (CSP) y sin cookies de NEO.
+(function () {
+  var parentOrigin = null, inner = null;
+  window.addEventListener("message", function (e) {
+    var d = e.data || {};
+    if (e.source === window.parent && d.neo === "app_doc" && typeof d.doc === "string") {
+      if (parentOrigin && parentOrigin !== e.origin) return;            // solo el NEO que la abrió puede darle documentos
+      parentOrigin = e.origin;
+      if (inner) inner.remove();
+      inner = document.createElement("iframe");
+      inner.setAttribute("sandbox", "allow-scripts allow-forms");
+      inner.setAttribute("referrerpolicy", "no-referrer");
+      inner.setAttribute("title", String(d.title || "App NEO").slice(0, 120));
+      inner.srcdoc = d.doc;
+      document.body.appendChild(inner);
+      return;
+    }
+    if (inner && e.source === inner.contentWindow && parentOrigin && d && d.neo === "app_action" && typeof d.action === "string") {
+      window.parent.postMessage({ neo: "app_action", action: String(d.action).slice(0, 60), args: d.args && typeof d.args === "object" ? d.args : {} }, parentOrigin);
+    }
+  });
+  window.parent.postMessage({ neo: "app_frame_ready" }, "*");             // NEO responde con el documento (a este origen, y solo a este)
+})();
+</script>
+</body>
+</html>

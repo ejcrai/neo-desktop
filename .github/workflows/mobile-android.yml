@@ -1,0 +1,188 @@
+name: Build NEO Mobile Android (APK on every release; signed AAB/APK once the keystore exists)
+
+# Bloque 11 (11-dic-2026): every desktop tag v* also builds the Android app and attaches NEO-Mobile-android.apk to that release, so
+# GET /v1/desktop/download/android always finds it. Without the keystore secrets the APK is a debug build (installable by hand,
+# never for Google Play); with them, the release build is signed. No store is published to from here.
+
+on:
+  workflow_dispatch:
+    inputs:
+      build_format:
+        description: "Bundle format to build (aab, apk, or both)"
+        required: true
+        default: "both"
+        type: choice
+        options:
+          - both
+          - aab
+          - apk
+  push:
+    tags:
+      - "mobile-v*"
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  build-android:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Zero-Leak artifact check
+        run: |
+          if [ -f scripts/scan_secrets_build.py ]; then
+            python3 scripts/scan_secrets_build.py apps/web/dist mobile
+          fi
+
+      - name: Setup Java 17 (Temurin)
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Setup Android SDK & NDK (API 35)
+        uses: android-actions/setup-android@v3
+        with:
+          packages: "platforms;android-35 build-tools;35.0.0 platform-tools ndk;27.2.12479018"
+
+      - name: Configure ANDROID_HOME & NDK_HOME
+        run: |
+          echo "ANDROID_HOME=${ANDROID_SDK_ROOT:-$HOME/Android/Sdk}" >> "$GITHUB_ENV"
+          echo "NDK_HOME=${ANDROID_SDK_ROOT:-$HOME/Android/Sdk}/ndk/27.2.12479018" >> "$GITHUB_ENV"
+
+      - name: Setup Rust toolchain with Android targets
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android,armv7-linux-androideabi,x86_64-linux-android
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "mobile/src-tauri -> target"
+
+      - name: Install Tauri CLI v2
+        run: cargo install tauri-cli --version "^2" --locked
+
+      - name: Bootstrap Android Gradle harness if gradlew is missing (idempotent overlay)
+        working-directory: mobile
+        run: |
+          if [ ! -f src-tauri/gen/android/gradlew ]; then
+            OVERLAY="$RUNNER_TEMP/android-overlay"
+            rm -rf "$OVERLAY"
+            mkdir -p "$OVERLAY"
+            mv src-tauri/gen/android "$OVERLAY/android"
+
+            cargo tauri android init --ci
+
+            cp -f "$OVERLAY/android/app/proguard-rules.pro" src-tauri/gen/android/app/proguard-rules.pro
+            cp -f "$OVERLAY/android/app/src/main/AndroidManifest.xml" src-tauri/gen/android/app/src/main/AndroidManifest.xml
+            cp -a "$OVERLAY/android/app/src/main/java/." src-tauri/gen/android/app/src/main/java/
+            cp -a "$OVERLAY/android/app/src/main/res/." src-tauri/gen/android/app/src/main/res/
+
+            python3 - <<'PY'
+          import pathlib, re
+          g = pathlib.Path("src-tauri/gen/android/app/build.gradle.kts")
+          txt = g.read_text(encoding="utf-8")
+          txt = re.sub(r"compileSdk\s*=\s*\d+", "compileSdk = 35", txt)
+          txt = re.sub(r"targetSdk\s*=\s*\d+", "targetSdk = 35", txt)
+          txt = re.sub(r"minSdk\s*=\s*\d+", "minSdk = 26", txt)
+          if "ANDROID_KEYSTORE_PATH" not in txt:
+              signing_block = """
+          signingConfigs {
+              create("release") {
+                  val ksPath = System.getenv("ANDROID_KEYSTORE_PATH")
+                  val ksPass = System.getenv("ANDROID_KEYSTORE_PASSWORD")
+                  val kAlias = System.getenv("ANDROID_KEY_ALIAS")
+                  val kPass = System.getenv("ANDROID_KEY_PASSWORD")
+                  if (!ksPath.isNullOrBlank() && !ksPass.isNullOrBlank() && !kAlias.isNullOrBlank() && !kPass.isNullOrBlank()) {
+                      storeFile = file(ksPath)
+                      storePassword = ksPass
+                      keyAlias = kAlias
+                      keyPassword = kPass
+                  }
+              }
+          }
+          """
+              txt = txt.replace("buildTypes {", signing_block + "\n    buildTypes {", 1)
+              txt = txt.replace(
+                  'getByName("release") {',
+                  'getByName("release") {\n            val rel = signingConfigs.getByName("release")\n            if (rel.storeFile != null) { signingConfig = rel }',
+                  1,
+              )
+          g.write_text(txt, encoding="utf-8")
+          PY
+          fi
+          chmod +x src-tauri/gen/android/gradlew
+
+      - name: Decode Android upload keystore (optional if secrets configured)
+        id: keystore
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+        run: |
+          if [ -n "$ANDROID_KEYSTORE_BASE64" ]; then
+            echo "$ANDROID_KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/neo-upload.jks"
+            echo "ANDROID_KEYSTORE_PATH=$RUNNER_TEMP/neo-upload.jks" >> "$GITHUB_ENV"
+            echo "signed=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "signed=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Build Android AAB / APK (Tauri v2)
+        working-directory: mobile
+        env:
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          ANDROID_VERSION_NAME: ${{ startsWith(github.ref_name, 'v') && github.ref_name || '' }}
+        run: |
+          if [ -n "${ANDROID_VERSION_NAME:-}" ]; then
+            export ANDROID_VERSION_NAME="${ANDROID_VERSION_NAME#v}"
+            export ANDROID_VERSION_CODE=$(echo "$ANDROID_VERSION_NAME" | awk -F. '{printf "%d%02d%02d", $1, $2, $3}')
+          else
+            unset ANDROID_VERSION_NAME
+          fi
+          if [ "${{ steps.keystore.outputs.signed }}" != "true" ]; then
+            # no keystore yet: a debug APK (signed with the debug key, installable by hand), never an unsigned release
+            cargo tauri android build --apk --debug --target aarch64
+          elif [ "${{ inputs.build_format }}" = "aab" ]; then
+            cargo tauri android build --aab --target aarch64
+          elif [ "${{ inputs.build_format }}" = "apk" ]; then
+            cargo tauri android build --apk --target aarch64
+          else
+            cargo tauri android build --aab --apk
+          fi
+
+      - name: Clean temporary keystore
+        if: always()
+        run: rm -f "$RUNNER_TEMP/neo-upload.jks"
+
+      - name: Upload Android artifacts (.aab / .apk)
+        uses: actions/upload-artifact@v4
+        with:
+          name: neo-mobile-android
+          path: |
+            mobile/src-tauri/gen/android/app/build/outputs/bundle/release/*.aab
+            mobile/src-tauri/gen/android/app/build/outputs/apk/universal/release/*.apk
+            mobile/src-tauri/gen/android/app/build/outputs/apk/release/*.apk
+            mobile/src-tauri/gen/android/app/build/outputs/apk/universal/debug/*.apk
+            mobile/src-tauri/gen/android/app/build/outputs/apk/arm64/debug/*.apk
+          if-no-files-found: warn
+
+      - name: Attach NEO-Mobile-android.apk to the desktop release (tags v*)
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -eu
+          APK=$(ls mobile/src-tauri/gen/android/app/build/outputs/apk/*/release/*.apk mobile/src-tauri/gen/android/app/build/outputs/apk/release/*.apk \
+                   mobile/src-tauri/gen/android/app/build/outputs/apk/*/debug/*.apk 2>/dev/null | head -1)
+          test -n "$APK"
+          cp "$APK" NEO-Mobile-android.apk
+          for i in 1 2 3 4 5 6 7 8 9 10; do
+            gh release view "$GITHUB_REF_NAME" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1 && break
+            sleep 30            # the desktop workflow creates the release; wait for it
+          done
+          gh release upload "$GITHUB_REF_NAME" -R "$GITHUB_REPOSITORY" --clobber NEO-Mobile-android.apk

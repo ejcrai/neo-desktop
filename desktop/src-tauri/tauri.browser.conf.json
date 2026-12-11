@@ -1,0 +1,39 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "NEO Browser",
+  "version": "10.8.0",
+  "identifier": "cloud.neo.browser",
+  "app": {
+    "windows": [
+      {
+        "label": "main",
+        "title": "NEO Browser",
+        "width": 1440,
+        "height": 900,
+        "minWidth": 1024,
+        "minHeight": 680,
+        "center": true,
+        "resizable": true
+      }
+    ]
+  },
+  "bundle": {
+    "createUpdaterArtifacts": true
+  },
+  "plugins": {
+    "deep-link": {
+      "desktop": {
+        "schemes": ["neobrowser", "neo"]
+      }
+    },
+    "updater": {
+      "active": true,
+      "dialog": false,
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDcyQjU3Njk2QjQ3NzdFNkMKUldSc2ZuZTBsbmExY253bEY5ZjMrY05iOEttSk5yT2xoL29yRXRCRWZ1SGVlWDBpRkxnajc3RTQK",
+      "endpoints": [
+        "https://github.com/ejcrai/neo-desktop/releases/latest/download/latest-browser.json",
+        "https://api.178-104-87-104.sslip.io/v1/updates/browser/latest.json"
+      ]
+    }
+  }
+}

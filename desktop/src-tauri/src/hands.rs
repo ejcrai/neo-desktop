@@ -1,0 +1,1442 @@
+//! NEO Desktop hands (bloque 11, 11-dic-2026): the local tools that NEO's server-side brain asks this computer to run.
+//!
+//! The brain (the role order, the prompts, the guard, the Black Box) stays on NEO's server. Here only the hands run:
+//! files (list, read, write, edit, search, move, mkdir, trash), commands that can be cancelled, the local CLIs the person
+//! already signed in to (claude, codex, gemini), opening a folder in an installed app, and tool detection.
+//! Every path is resolved inside the folders the person authorized once (one folder, several folders or the whole home
+//! folder), with a fixed exclusion list that is never read or written. Errors carry their real cause: nothing is swallowed.
+
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::fs;
+use std::path::{Component, Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
+use tauri::{AppHandle, State};
+
+use crate::{AuthorizedRoot, DesktopState, LocalPcPermissionState};
+
+pub const MAX_OUT_BYTES: usize = 32 * 1024;
+pub const MODEL_OUT_BYTES: usize = 768 * 1024;
+pub const MAX_READ_BYTES: usize = 256 * 1024;
+pub const DEFAULT_TIMEOUT_S: u64 = 120;
+pub const MAX_TIMEOUT_S: u64 = 600;
+pub const TRASH_DIR: &str = ".neo-papelera";
+pub const MASS_DELETE_LIMIT: usize = 20;
+const MAX_LIST_ENTRIES: usize = 1500;
+const MAX_SEARCH_HITS: usize = 200;
+const MAX_SEARCH_FILE_BYTES: u64 = 2 * 1024 * 1024;
+const SKIP_DIRS: &[&str] = &[
+    ".git", "node_modules", "target", "dist", "build", "__pycache__", ".venv", "venv", ".next", ".cache", ".gradle", TRASH_DIR,
+];
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct HandRoot {
+    pub path: PathBuf,
+    pub write: bool,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct HandCall {
+    pub tool: String,
+    #[serde(default)]
+    pub args: Value,
+    #[serde(default)]
+    pub run_id: Option<String>,
+    #[serde(default)]
+    pub mode: Option<String>,
+    #[serde(default)]
+    pub confirm: bool,
+    /// set by NEO's server when the call must be confirmed by the person (a path outside the folders, a CLI agent run)
+    #[serde(default)]
+    pub needs_confirm: Option<String>,
+}
+
+// ---------------------------------------------------------------- roots and exclusions
+
+pub fn home_dir() -> Option<PathBuf> {
+    #[cfg(windows)]
+    let raw = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME"));
+    #[cfg(not(windows))]
+    let raw = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"));
+    raw.map(PathBuf::from).filter(|p| p.is_dir())
+}
+
+/// The folders this computer's permission authorizes, in order (the first one is where relative paths start).
+pub fn roots_from_permission(perm: &LocalPcPermissionState, session_dir: Option<PathBuf>) -> Vec<HandRoot> {
+    if !perm.granted {
+        return Vec::new();
+    }
+    let single = || -> Vec<HandRoot> {
+        session_dir
+            .clone()
+            .or_else(|| perm.workspace_dir.as_deref().map(PathBuf::from))
+            .filter(|p| p.is_dir())
+            .map(|p| vec![HandRoot { path: p, write: true }])
+            .unwrap_or_default()
+    };
+    match perm.access.as_str() {
+        "home" => home_dir().map(|h| vec![HandRoot { path: h, write: true }]).unwrap_or_default(),
+        "folders" => {
+            let list: Vec<HandRoot> = perm
+                .roots
+                .iter()
+                .filter(|r| Path::new(&r.path).is_dir())
+                .map(|r| HandRoot { path: PathBuf::from(&r.path), write: r.mode != "ro" })
+                .collect();
+            if list.is_empty() {
+                single()
+            } else {
+                list
+            }
+        }
+        _ => single(),
+    }
+}
+
+/// Never read or written, whatever the person authorized: keys, browser profiles and cookies, keychains, credentials,
+/// `.env` files and NEO's own data folder.
+pub fn is_excluded(p: &Path) -> bool {
+    let s = p.to_string_lossy().to_lowercase().replace('\\', "/");
+    let name = p.file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default();
+    if name == ".env" || name.starts_with(".env.") {
+        return true;
+    }
+    const SEGMENTS: &[&str] = &[
+        "/.ssh",
+        "/.gnupg",
+        "/.aws",
+        "/appdata/local/google/chrome/user data",
+        "/appdata/local/microsoft/edge/user data",
+        "/appdata/roaming/mozilla/firefox",
+        "/appdata/local/bravesoftware",
+        "/appdata/roaming/opera software",
+        "/appdata/roaming/microsoft/credentials",
+        "/appdata/local/microsoft/credentials",
+        "/appdata/roaming/microsoft/protect",
+        "/appdata/roaming/microsoft/crypto",
+        "/appdata/roaming/microsoft/vault",
+        "/appdata/local/microsoft/vault",
+        "/library/keychains",
+        "/library/cookies",
+        "/library/safari",
+        "/library/application support/google/chrome",
+        "/library/application support/firefox",
+        "/library/application support/bravesoftware",
+        "/library/application support/microsoft edge",
+        "/.mozilla",
+        "/.config/google-chrome",
+        "/.config/chromium",
+        "/.config/bravesoftware",
+        "/.local/share/keyrings",
+        "/.neo",
+        "/cloud.neo.desktop",
+        "/cloud.neo.browser",
+        // token stores of developer tools
+        "/.git-credentials",
+        "/.npmrc",
+        "/.netrc",
+        "/.pypirc",
+        "/.codex/auth.json",
+        "/.claude/.credentials.json",
+        "/.config/gh",
+        "/.config/gcloud",
+        "/.docker/config.json",
+        "/.kube",
+        "/.azure",
+    ];
+    SEGMENTS.iter().any(|seg| s.ends_with(seg) || s.contains(&format!("{}/", seg)))
+}
+
+/// True when a command line names a protected place (keys, token stores, browser profiles, `.env`).
+pub fn mentions_protected(text: &str) -> bool {
+    let t = format!(" {} ", text.to_lowercase().replace('\\', "/"));
+    const NAMES: &[&str] = &[
+        ".ssh", ".gnupg", ".aws", ".git-credentials", ".npmrc", ".netrc", ".pypirc", ".codex/auth.json", ".claude/.credentials.json",
+        ".config/gh", ".config/gcloud", ".docker/config.json", ".kube", ".azure", "id_rsa", "id_ed25519", "microsoft/credentials", "library/keychains",
+        "user data/default", "login data", "library/cookies", "microsoft/vault", "microsoft/protect", ".neo/", "cloud.neo.desktop", "cloud.neo.browser",
+    ];
+    if NAMES.iter().any(|n| t.contains(n)) {
+        return true;
+    }
+    // a .env file as a word of the command (.env, .env.local, ./x/.env)
+    t.split(|c: char| c.is_whitespace() || c == '"' || c == '\'' || c == '=' || c == '<' || c == '>' || c == '|')
+        .any(|w| {
+            let name = w.rsplit('/').next().unwrap_or(w);
+            name == ".env" || name.starts_with(".env.")
+        })
+}
+
+/// Folders that hold a system's or a browser's data: never moved or sent to the trash as a whole.
+pub fn is_system_folder(p: &Path) -> bool {
+    let name = p.file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default();
+    if matches!(name.as_str(), "appdata" | "library" | ".config" | ".local" | "application support" | "applications" | "program files" | "windows") {
+        return true;
+    }
+    home_dir().map(|h| canonical_lenient(&h) == canonical_lenient(p)).unwrap_or(false)
+}
+
+fn lexical_normalize(p: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for c in p.components() {
+        match c {
+            Component::ParentDir => {
+                out.pop();
+            }
+            Component::CurDir => {}
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+/// Canonicalizes the nearest existing ancestor (so a link cannot lead outside a root) and re-appends the rest.
+fn canonical_lenient(p: &Path) -> PathBuf {
+    let mut cur = p.to_path_buf();
+    let mut rest: Vec<std::ffi::OsString> = Vec::new();
+    loop {
+        if let Ok(c) = fs::canonicalize(&cur) {
+            let mut out = c;
+            for r in rest.iter().rev() {
+                out.push(r);
+            }
+            return out;
+        }
+        match (cur.file_name().map(|n| n.to_os_string()), cur.parent().map(|x| x.to_path_buf())) {
+            (Some(n), Some(par)) if !par.as_os_str().is_empty() => {
+                rest.push(n);
+                cur = par;
+            }
+            _ => return p.to_path_buf(),
+        }
+    }
+}
+
+fn root_canonical(r: &HandRoot) -> PathBuf {
+    fs::canonicalize(&r.path).unwrap_or_else(|_| r.path.clone())
+}
+
+/// Resolves a path the brain sent («src/app.ts», «@1/notes.md» for the second root, or an absolute path) inside the roots.
+pub fn resolve_in_roots(roots: &[HandRoot], raw: &str, want_write: bool) -> Result<(PathBuf, usize), String> {
+    if roots.is_empty() {
+        return Err("No folder is authorized on this computer yet: choose one in Connections → My PC.".to_string());
+    }
+    let raw = raw.trim();
+    let (root_idx, rel) = if let Some(stripped) = raw.strip_prefix('@') {
+        let (idx_s, rest) = stripped.split_once(['/', '\\']).unwrap_or((stripped, ""));
+        let idx: usize = idx_s.parse().map_err(|_| format!("Unknown folder reference: {}", raw))?;
+        if idx >= roots.len() {
+            return Err(format!("There is no authorized folder number {}", idx));
+        }
+        (idx, rest.to_string())
+    } else {
+        (0, raw.to_string())
+    };
+    let candidate = if rel.is_empty() || rel == "." {
+        roots[root_idx].path.clone()
+    } else {
+        let p = PathBuf::from(&rel);
+        if p.is_absolute() {
+            p
+        } else {
+            roots[root_idx].path.join(p)
+        }
+    };
+    let canon = canonical_lenient(&lexical_normalize(&candidate));
+    for (i, r) in roots.iter().enumerate() {
+        let rc = root_canonical(r);
+        if canon.starts_with(&rc) {
+            if is_excluded(&canon) {
+                return Err(format!("NEO never touches this path (protected): {}", raw));
+            }
+            if want_write && !r.write {
+                return Err(format!("This folder is authorized as read-only: {}", crate::clean_display_path(&r.path)));
+            }
+            return Ok((canon, i));
+        }
+    }
+    Err(format!("Outside the folders you authorized: {}", raw))
+}
+
+fn rel_display(roots: &[HandRoot], idx: usize, p: &Path) -> String {
+    let rc = root_canonical(&roots[idx]);
+    let rel = p.strip_prefix(&rc).map(|x| x.to_string_lossy().replace('\\', "/")).unwrap_or_else(|_| crate::clean_display_path(p));
+    let rel = if rel.is_empty() { ".".to_string() } else { rel };
+    if idx == 0 {
+        rel
+    } else {
+        format!("@{}/{}", idx, rel)
+    }
+}
+
+// ---------------------------------------------------------------- small helpers
+
+fn arg_str(args: &Value, key: &str) -> Option<String> {
+    args.get(key).and_then(|v| v.as_str()).map(|s| s.to_string())
+}
+
+fn arg_u64(args: &Value, key: &str) -> Option<u64> {
+    args.get(key).and_then(|v| v.as_u64())
+}
+
+fn arg_bool(args: &Value, key: &str) -> bool {
+    args.get(key).and_then(|v| v.as_bool()).unwrap_or(false)
+}
+
+fn fail(msg: impl Into<String>) -> Value {
+    json!({ "ok": false, "error": msg.into() })
+}
+
+/// Keeps the head and the tail of a long output, and says it was cut.
+pub fn clip_output(raw: &[u8], limit: usize) -> (String, bool) {
+    let s = String::from_utf8_lossy(raw).to_string();
+    if s.len() <= limit {
+        return (s, false);
+    }
+    let half = limit / 2;
+    let mut head_end = half;
+    while !s.is_char_boundary(head_end) {
+        head_end -= 1;
+    }
+    let mut tail_start = s.len() - half;
+    while !s.is_char_boundary(tail_start) {
+        tail_start += 1;
+    }
+    (format!("{}\n…[{} bytes cut]…\n{}", &s[..head_end], tail_start - head_end, &s[tail_start..]), true)
+}
+
+fn looks_binary(bytes: &[u8]) -> bool {
+    bytes.iter().take(8000).any(|b| *b == 0)
+}
+
+fn wildcard_match(pat: &[u8], txt: &[u8]) -> bool {
+    let (mut p, mut t, mut star, mut mark) = (0usize, 0usize, usize::MAX, 0usize);
+    while t < txt.len() {
+        if p < pat.len() && (pat[p] == b'?' || pat[p].eq_ignore_ascii_case(&txt[t])) {
+            p += 1;
+            t += 1;
+        } else if p < pat.len() && pat[p] == b'*' {
+            star = p;
+            mark = t;
+            p += 1;
+        } else if star != usize::MAX {
+            p = star + 1;
+            mark += 1;
+            t = mark;
+        } else {
+            return false;
+        }
+    }
+    while p < pat.len() && pat[p] == b'*' {
+        p += 1;
+    }
+    p == pat.len()
+}
+
+/// Glob over «/»-separated relative paths: «*» and «?» inside one segment, «**» for any number of segments.
+/// A pattern without «/» matches the file name anywhere.
+pub fn glob_match(pattern: &str, rel_path: &str) -> bool {
+    let pattern = pattern.trim().replace('\\', "/");
+    let rel = rel_path.replace('\\', "/");
+    if !pattern.contains('/') {
+        let name = rel.rsplit('/').next().unwrap_or(&rel);
+        return wildcard_match(pattern.as_bytes(), name.as_bytes());
+    }
+    let ps: Vec<&str> = pattern.split('/').filter(|s| !s.is_empty()).collect();
+    let ts: Vec<&str> = rel.split('/').filter(|s| !s.is_empty()).collect();
+    fn rec(ps: &[&str], ts: &[&str]) -> bool {
+        match ps.first() {
+            None => ts.is_empty(),
+            Some(&"**") => (0..=ts.len()).any(|k| rec(&ps[1..], &ts[k..])),
+            Some(seg) => !ts.is_empty() && wildcard_match(seg.as_bytes(), ts[0].as_bytes()) && rec(&ps[1..], &ts[1..]),
+        }
+    }
+    rec(&ps, &ts)
+}
+
+fn walk(dir: &Path, depth: usize, max_depth: usize, out: &mut Vec<(PathBuf, bool, u64)>, cap: usize) -> bool {
+    let rd = match fs::read_dir(dir) {
+        Ok(r) => r,
+        Err(_) => return false,
+    };
+    let mut entries: Vec<_> = rd.flatten().collect();
+    entries.sort_by_key(|e| e.file_name());
+    for e in entries {
+        if out.len() >= cap {
+            return true;
+        }
+        let p = e.path();
+        let name = e.file_name().to_string_lossy().to_string();
+        if is_excluded(&p) {
+            continue;
+        }
+        let ft = match e.file_type() {
+            Ok(f) => f,
+            Err(_) => continue,
+        };
+        if ft.is_symlink() {
+            continue;
+        }
+        if ft.is_dir() {
+            if SKIP_DIRS.contains(&name.as_str()) {
+                continue;
+            }
+            out.push((p.clone(), true, 0));
+            if depth + 1 < max_depth && walk(&p, depth + 1, max_depth, out, cap) {
+                return true;
+            }
+        } else {
+            let len = e.metadata().map(|m| m.len()).unwrap_or(0);
+            out.push((p, false, len));
+        }
+    }
+    false
+}
+
+// ---------------------------------------------------------------- confirmation rules
+
+/// Commands that NEO never runs without the person's yes, beyond the core lists in lib.rs: mass deletions and hard resets,
+/// and (in Supervised mode) global installs.
+pub fn local_confirmation_reason(command: &str, args: &[String], supervised: bool) -> Option<&'static str> {
+    let full = format!(" {} {} ", command, args.join(" ")).to_lowercase().replace('\t', " ");
+    let has = |needle: &str| full.contains(needle);
+    if (has(" rm ") && (has(" -r") || has(" -rf") || has(" -fr") || has(" --recursive")))
+        || (has(" del ") && has(" /s"))
+        || (has(" rmdir ") && has(" /s"))
+        || (has(" rd ") && has(" /s"))
+        || (has("remove-item") && has("-recurse"))
+    {
+        return Some("Deleting folders recursively needs your confirmation");
+    }
+    if has(" git reset --hard") || (has(" git clean") && (has(" -f") || has(" -x") || has(" -d"))) {
+        return Some("Discarding work in git needs your confirmation");
+    }
+    if has(" git push") || has(" npm publish") || has(" cargo publish") || has(" twine upload") || has(" gh repo delete") {
+        return Some("Publishing outside this computer needs your confirmation");
+    }
+    if supervised
+        && ((has(" npm ") && (has(" -g ") || has(" --global"))) || has(" winget ") || has(" choco ") || has(" brew install") || has(" scoop install"))
+    {
+        return Some("Installing programs for the whole computer needs your confirmation (Supervised mode)");
+    }
+    None
+}
+
+// ---------------------------------------------------------------- running processes, cancellable
+
+fn running() -> &'static Mutex<HashMap<String, Arc<tokio::sync::Notify>>> {
+    static RUNNING: OnceLock<Mutex<HashMap<String, Arc<tokio::sync::Notify>>>> = OnceLock::new();
+    RUNNING.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Stops a running command or CLI at once (Pause / Stop in «Right now»). Returns false when nothing was running with that id.
+pub fn cancel_run(run_id: &str) -> bool {
+    let n = running().lock().ok().and_then(|m| m.get(run_id).cloned());
+    match n {
+        Some(n) => {
+            n.notify_one();
+            true
+        }
+        None => false,
+    }
+}
+
+fn kill_tree(child: &mut tokio::process::Child) {
+    #[cfg(windows)]
+    {
+        if let Some(pid) = child.id() {
+            use std::os::windows::process::CommandExt;
+            let _ = std::process::Command::new("taskkill")
+                .args(["/PID", &pid.to_string(), "/T", "/F"])
+                .creation_flags(0x08000000)
+                .output();
+        }
+    }
+    #[cfg(unix)]
+    {
+        // the child leads its own process group (see run_process_io): signal the whole group
+        if let Some(pid) = child.id() {
+            let _ = std::process::Command::new("kill").args(["-KILL", &format!("-{}", pid)]).output();
+        }
+    }
+    let _ = child.start_kill();
+}
+
+pub async fn run_process(cmd: tokio::process::Command, cwd: &Path, timeout_s: u64, run_id: Option<String>) -> Value {
+    run_process_limited(cmd, cwd, timeout_s, run_id, MAX_OUT_BYTES).await
+}
+
+/// Same as run_process, with the output limit chosen by the caller (a CLI used as the model returns a whole turn).
+pub async fn run_process_limited(cmd: tokio::process::Command, cwd: &Path, timeout_s: u64, run_id: Option<String>, max_out: usize) -> Value {
+    run_process_io(cmd, cwd, timeout_s, run_id, max_out, None).await
+}
+
+/// The same, writing `input` to the process's standard input (a CLI's prompt goes this way: no command-line limit and no
+/// re-parsing by cmd.exe of the text it carries).
+pub async fn run_process_io(mut cmd: tokio::process::Command, cwd: &Path, timeout_s: u64, run_id: Option<String>, max_out: usize, input: Option<String>) -> Value {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    cmd.current_dir(cwd)
+        .stdin(if input.is_some() { std::process::Stdio::piped() } else { std::process::Stdio::null() })
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true);
+    #[cfg(unix)]
+    cmd.process_group(0);
+    let started = Instant::now();
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => return fail(format!("Could not start the command: {}", e)),
+    };
+    if let (Some(text), Some(mut sin)) = (input, child.stdin.take()) {
+        tokio::spawn(async move {
+            let _ = sin.write_all(text.as_bytes()).await;
+            let _ = sin.shutdown().await;
+        });
+    }
+    let mut so = child.stdout.take();
+    let mut se = child.stderr.take();
+    let out_task = tokio::spawn(async move {
+        let mut buf = Vec::new();
+        if let Some(s) = so.as_mut() {
+            let _ = s.read_to_end(&mut buf).await;
+        }
+        buf
+    });
+    let err_task = tokio::spawn(async move {
+        let mut buf = Vec::new();
+        if let Some(s) = se.as_mut() {
+            let _ = s.read_to_end(&mut buf).await;
+        }
+        buf
+    });
+    let notify = Arc::new(tokio::sync::Notify::new());
+    if let Some(ref id) = run_id {
+        if let Ok(mut m) = running().lock() {
+            m.insert(id.clone(), notify.clone());
+        }
+    }
+    crate::ACTIVE_LOCAL_TASKS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    let timeout = Duration::from_secs(timeout_s.clamp(1, MAX_TIMEOUT_S));
+    let mut ended = "exited";
+    let status = tokio::select! {
+        st = child.wait() => st.ok(),
+        _ = notify.notified() => { ended = "cancelled"; kill_tree(&mut child); child.wait().await.ok() }
+        _ = tokio::time::sleep(timeout) => { ended = "timed_out"; kill_tree(&mut child); child.wait().await.ok() }
+    };
+    crate::ACTIVE_LOCAL_TASKS.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    if let Some(ref id) = run_id {
+        if let Ok(mut m) = running().lock() {
+            m.remove(id);
+        }
+    }
+    let grace = Duration::from_secs(3);
+    let out = tokio::time::timeout(grace, out_task).await.ok().and_then(|r| r.ok()).unwrap_or_default();
+    let err = tokio::time::timeout(grace, err_task).await.ok().and_then(|r| r.ok()).unwrap_or_default();
+    let (stdout, cut_o) = clip_output(&out, max_out * 3 / 4);
+    let (stderr, cut_e) = clip_output(&err, MAX_OUT_BYTES / 4);
+    let code = status.and_then(|s| s.code());
+    let ok = ended == "exited" && code == Some(0);
+    let mut v = json!({
+        "ok": ok,
+        "exit_code": code,
+        "stdout": stdout,
+        "stderr": stderr,
+        "truncated": cut_o || cut_e,
+        "duration_ms": started.elapsed().as_millis() as u64,
+        "ended": ended,
+    });
+    if ended == "timed_out" {
+        v["error"] = json!(format!("Stopped after {} s (time limit)", timeout.as_secs()));
+    } else if ended == "cancelled" {
+        v["error"] = json!("Stopped by the person");
+    }
+    v
+}
+
+fn shell_command(raw: &str, args: &[String]) -> tokio::process::Command {
+    if args.is_empty() && raw.contains(char::is_whitespace) {
+        #[cfg(windows)]
+        {
+            let mut c = tokio::process::Command::new("cmd");
+            c.args(["/C", raw]);
+            c.creation_flags(0x08000000);
+            c
+        }
+        #[cfg(not(windows))]
+        {
+            let mut c = tokio::process::Command::new("sh");
+            c.args(["-c", raw]);
+            c
+        }
+    } else {
+        crate::build_tokio_shell_or_bin_command(raw, args)
+    }
+}
+
+// ---------------------------------------------------------------- local CLIs
+
+/// The arguments for each signed-in local CLI. `agent` lets the CLI edit files with its own tools inside the folder;
+/// otherwise it answers as a model (text in, text out).
+pub fn cli_args(bridge: &str, prompt: &str, agent: bool) -> Result<Vec<String>, String> {
+    let p = prompt.trim();
+    if p.is_empty() {
+        return Err("The prompt for the CLI is empty".to_string());
+    }
+    let p = p.to_string();
+    Ok(match (bridge, agent) {
+        ("claude", false) => vec!["-p".into(), p],
+        ("claude", true) => vec!["-p".into(), p, "--permission-mode".into(), "acceptEdits".into()],
+        ("codex", false) => vec!["exec".into(), "--skip-git-repo-check".into(), p],
+        ("codex", true) => vec!["exec".into(), "--full-auto".into(), "--skip-git-repo-check".into(), p],
+        ("gemini", false) => vec!["-p".into(), p],
+        ("gemini", true) => vec!["-p".into(), p, "--yolo".into()],
+        _ => return Err(format!("This CLI is not supported: {}", bridge)),
+    })
+}
+
+/// The arguments when the prompt goes through standard input (what NEO uses): short and fixed, whatever the prompt holds.
+pub fn cli_args_stdin(bridge: &str, agent: bool) -> Result<Vec<String>, String> {
+    Ok(match (bridge, agent) {
+        ("claude", false) => vec!["-p".into()],
+        ("claude", true) => vec!["-p".into(), "--permission-mode".into(), "acceptEdits".into()],
+        ("codex", false) => vec!["exec".into(), "--skip-git-repo-check".into(), "-".into()],
+        ("codex", true) => vec!["exec".into(), "--full-auto".into(), "--skip-git-repo-check".into(), "-".into()],
+        ("gemini", false) => vec!["-p".into(), "Follow the instructions given on standard input.".into()],
+        ("gemini", true) => vec!["-p".into(), "Follow the instructions given on standard input.".into(), "--yolo".into()],
+        _ => return Err(format!("This CLI is not supported: {}", bridge)),
+    })
+}
+
+pub fn find_cli(bridge: &str) -> Option<PathBuf> {
+    crate::OFFICIAL_CLI_SPECS.iter().find(|s| s.id == bridge).and_then(crate::find_official_cli_binary)
+}
+
+/// Runs a CLI as a model (used by execute_local_model_step for providers named «cli:claude», «cli:codex», «cli:gemini»).
+pub async fn cli_as_model(bridge: &str, system: &str, prompt: &str, cwd: Option<PathBuf>) -> Result<String, String> {
+    cli_as_model_run(bridge, system, prompt, cwd, None).await
+}
+
+pub async fn cli_as_model_run(bridge: &str, system: &str, prompt: &str, cwd: Option<PathBuf>, run_id: Option<String>) -> Result<String, String> {
+    let bin = find_cli(bridge).ok_or_else(|| format!("The {} CLI is not installed on this computer", bridge))?;
+    let full = format!("{}\n\n{}", system.trim(), prompt.trim());
+    if full.trim().is_empty() {
+        return Err("The prompt for the CLI is empty".to_string());
+    }
+    let args = cli_args_stdin(bridge, false)?;
+    let cmd = crate::build_tokio_process_command(&bin, &args);
+    let dir = cwd.filter(|p| p.is_dir()).or_else(home_dir).unwrap_or_else(std::env::temp_dir);
+    let res = run_process_io(cmd, &dir, MAX_TIMEOUT_S, run_id, MODEL_OUT_BYTES, Some(full)).await;
+    if res.get("ended").and_then(|v| v.as_str()) == Some("cancelled") {
+        return Err("cancelled".to_string());
+    }
+    if res.get("ok").and_then(|v| v.as_bool()) == Some(true) {
+        Ok(res.get("stdout").and_then(|v| v.as_str()).unwrap_or("").trim().to_string())
+    } else {
+        let why = res
+            .get("error")
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string())
+            .unwrap_or_else(|| res.get("stderr").and_then(|v| v.as_str()).unwrap_or("").chars().take(600).collect());
+        Err(format!("{} CLI failed: {}", bridge, why))
+    }
+}
+
+// ---------------------------------------------------------------- apps
+
+fn antigravity_exe() -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        let base = std::env::var_os("LOCALAPPDATA").map(PathBuf::from)?;
+        let p = base.join("Programs").join("antigravity").join("Antigravity.exe");
+        p.is_file().then_some(p)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let p = PathBuf::from("/Applications/Antigravity.app");
+        p.is_dir().then_some(p)
+    }
+    #[cfg(all(not(windows), not(target_os = "macos")))]
+    {
+        crate::find_in_path(&["antigravity"])
+    }
+}
+
+fn capcut_installed() -> bool {
+    #[cfg(windows)]
+    {
+        std::env::var_os("LOCALAPPDATA")
+            .map(PathBuf::from)
+            .map(|b| b.join("CapCut").join("Apps").join("CapCut.exe").is_file())
+            .unwrap_or(false)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        Path::new("/Applications/CapCut.app").is_dir()
+    }
+    #[cfg(all(not(windows), not(target_os = "macos")))]
+    {
+        false
+    }
+}
+
+fn open_with(app: &str, target: &Path) -> Result<(), String> {
+    let t = target.to_string_lossy().to_string();
+    let mut cmd = match app {
+        "antigravity" => {
+            let exe = antigravity_exe().ok_or_else(|| "Antigravity is not installed on this computer".to_string())?;
+            #[cfg(target_os = "macos")]
+            {
+                let mut c = std::process::Command::new("open");
+                c.args(["-a", &exe.to_string_lossy(), &t]);
+                c
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                let mut c = std::process::Command::new(exe);
+                c.arg(&t);
+                c
+            }
+        }
+        _ => {
+            #[cfg(windows)]
+            {
+                let mut c = std::process::Command::new("explorer");
+                c.arg(&t);
+                c
+            }
+            #[cfg(target_os = "macos")]
+            {
+                let mut c = std::process::Command::new("open");
+                c.arg(&t);
+                c
+            }
+            #[cfg(all(not(windows), not(target_os = "macos")))]
+            {
+                let mut c = std::process::Command::new("xdg-open");
+                c.arg(&t);
+                c
+            }
+        }
+    };
+    cmd.spawn().map(|_| ()).map_err(|e| format!("Could not open it: {}", e))
+}
+
+async fn detect_tools() -> Value {
+    let mut tools = serde_json::Map::new();
+    for (id, bins) in [
+        ("python", vec!["python", "python3", "py"]),
+        ("node", vec!["node"]),
+        ("npm", vec!["npm"]),
+        ("git", vec!["git"]),
+        ("ffmpeg", vec!["ffmpeg"]),
+        ("blender", vec!["blender"]),
+        ("uv", vec!["uv"]),
+    ] {
+        let hit = crate::find_in_path(&bins);
+        tools.insert(id.to_string(), json!({ "installed": hit.is_some(), "path": hit.map(|p| crate::clean_display_path(&p)) }));
+    }
+    #[cfg(windows)]
+    {
+        if tools.get("ffmpeg").and_then(|v| v.get("installed")).and_then(|b| b.as_bool()) != Some(true) && Path::new(r"C:\ffmpeg\ffmpeg.exe").is_file() {
+            tools.insert("ffmpeg".into(), json!({ "installed": true, "path": r"C:\ffmpeg\ffmpeg.exe" }));
+        }
+        if tools.get("blender").and_then(|v| v.get("installed")).and_then(|b| b.as_bool()) != Some(true) {
+            if let Some(pf) = std::env::var_os("ProgramFiles") {
+                let base = PathBuf::from(pf).join("Blender Foundation");
+                if let Ok(rd) = fs::read_dir(&base) {
+                    for e in rd.flatten() {
+                        let exe = e.path().join("blender.exe");
+                        if exe.is_file() {
+                            tools.insert("blender".into(), json!({ "installed": true, "path": crate::clean_display_path(&exe) }));
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let mut clis = serde_json::Map::new();
+    for id in ["claude", "codex", "gemini"] {
+        let hit = find_cli(id);
+        clis.insert(id.to_string(), json!({ "installed": hit.is_some(), "path": hit.map(|p| crate::clean_display_path(&p)) }));
+    }
+    let apps = json!({
+        "antigravity": { "installed": antigravity_exe().is_some(), "can": "open_folder" },
+        "capcut": { "installed": capcut_installed(), "can": "open_file" },
+    });
+    let client = reqwest::Client::builder().timeout(Duration::from_millis(900)).build().ok();
+    let mut compute = serde_json::Map::new();
+    for (id, url, key) in [
+        ("ollama", "http://127.0.0.1:11434/api/tags", "models"),
+        ("lmstudio", "http://127.0.0.1:1234/v1/models", "data"),
+        ("comfyui", "http://127.0.0.1:8188/system_stats", "system"),
+    ] {
+        let mut up = false;
+        if let Some(c) = client.as_ref() {
+            if let Ok(r) = c.get(url).send().await {
+                if r.status().is_success() {
+                    if let Ok(v) = r.json::<Value>().await {
+                        up = v.get(key).is_some();
+                    }
+                }
+            }
+        }
+        compute.insert(id.to_string(), json!({ "running": up }));
+    }
+    json!({ "ok": true, "tools": tools, "clis": clis, "apps": apps, "compute": compute, "os": std::env::consts::OS })
+}
+
+// ---------------------------------------------------------------- the tools
+
+pub async fn exec_call(roots: &[HandRoot], call: &HandCall) -> Value {
+    let a = &call.args;
+    let supervised = call.mode.as_deref().map(|m| m != "autonomous").unwrap_or(true);
+    if let Some(reason) = call.needs_confirm.as_deref().map(str::trim).filter(|r| !r.is_empty()) {
+        if !call.confirm {
+            return json!({ "ok": false, "requires_confirmation": true, "reason": reason });
+        }
+    }
+    match call.tool.as_str() {
+        "fs.list" => {
+            let (dir, idx) = match resolve_in_roots(roots, &arg_str(a, "path").unwrap_or_default(), false) {
+                Ok(x) => x,
+                Err(e) => return fail(e),
+            };
+            if !dir.is_dir() {
+                return fail(format!("Not a folder: {}", rel_display(roots, idx, &dir)));
+            }
+            let depth = arg_u64(a, "depth").unwrap_or(1).clamp(1, 4) as usize;
+            let mut out = Vec::new();
+            let truncated = walk(&dir, 0, depth, &mut out, MAX_LIST_ENTRIES);
+            let entries: Vec<Value> = out
+                .iter()
+                .map(|(p, is_dir, len)| json!({ "path": rel_display(roots, idx, p), "kind": if *is_dir { "dir" } else { "file" }, "bytes": len }))
+                .collect();
+            json!({ "ok": true, "path": rel_display(roots, idx, &dir), "entries": entries, "truncated": truncated })
+        }
+        "fs.read" => {
+            let (p, idx) = match resolve_in_roots(roots, &arg_str(a, "path").unwrap_or_default(), false) {
+                Ok(x) => x,
+                Err(e) => return fail(e),
+            };
+            let bytes = match fs::read(&p) {
+                Ok(b) => b,
+                Err(e) => return fail(format!("Could not read {}: {}", rel_display(roots, idx, &p), e)),
+            };
+            if looks_binary(&bytes) {
+                return json!({ "ok": false, "error": "Binary file: it cannot be read as text", "bytes": bytes.len() });
+            }
+            let text = String::from_utf8_lossy(&bytes);
+            let lines: Vec<&str> = text.lines().collect();
+            let total = lines.len();
+            let from = arg_u64(a, "offset").unwrap_or(1).max(1) as usize;
+            let limit = arg_u64(a, "limit").unwrap_or(2000).clamp(1, 5000) as usize;
+            let mut content = String::new();
+            let mut to = from.saturating_sub(1);
+            for (i, l) in lines.iter().enumerate().skip(from - 1).take(limit) {
+                if content.len() + l.len() + 1 > MAX_READ_BYTES {
+                    break;
+                }
+                content.push_str(l);
+                content.push('\n');
+                to = i + 1;
+            }
+            let next = if to < total { Value::from(to + 1) } else { Value::Null };
+            json!({ "ok": true, "path": rel_display(roots, idx, &p), "content": content, "from": from, "to": to, "total_lines": total, "next_offset": next })
+        }
+        "fs.write" => {
+            let (p, idx) = match resolve_in_roots(roots, &arg_str(a, "path").unwrap_or_default(), true) {
+                Ok(x) => x,
+                Err(e) => return fail(e),
+            };
+            let content = arg_str(a, "content").unwrap_or_default();
+            if let Some(parent) = p.parent() {
+                if let Err(e) = fs::create_dir_all(parent) {
+                    return fail(format!("Could not create the folder: {}", e));
+                }
+            }
+            let existed = p.exists();
+            match fs::write(&p, content.as_bytes()) {
+                Ok(()) => json!({ "ok": true, "path": rel_display(roots, idx, &p), "bytes": content.len(), "created": !existed }),
+                Err(e) => fail(format!("Could not write {}: {}", rel_display(roots, idx, &p), e)),
+            }
+        }
+        "fs.edit" => {
+            let (p, idx) = match resolve_in_roots(roots, &arg_str(a, "path").unwrap_or_default(), true) {
+                Ok(x) => x,
+                Err(e) => return fail(e),
+            };
+            let mut text = match fs::read_to_string(&p) {
+                Ok(t) => t,
+                Err(e) => return fail(format!("Could not read {}: {}", rel_display(roots, idx, &p), e)),
+            };
+            let edits = a.get("edits").and_then(|v| v.as_array()).cloned().unwrap_or_else(|| {
+                vec![json!({ "old": arg_str(a, "old").unwrap_or_default(), "new": arg_str(a, "new").unwrap_or_default(), "replace_all": arg_bool(a, "replace_all") })]
+            });
+            for (n, e) in edits.iter().enumerate() {
+                let old = e.get("old").and_then(|v| v.as_str()).unwrap_or("");
+                let new = e.get("new").and_then(|v| v.as_str()).unwrap_or("");
+                let all = e.get("replace_all").and_then(|v| v.as_bool()).unwrap_or(false);
+                if old.is_empty() {
+                    return fail(format!("Edit {}: the text to replace is empty", n + 1));
+                }
+                let count = text.matches(old).count();
+                if count == 0 {
+                    return fail(format!("Edit {}: the text to replace was not found", n + 1));
+                }
+                if count > 1 && !all {
+                    return fail(format!("Edit {}: the text appears {} times; give more context or replace_all", n + 1, count));
+                }
+                text = if all { text.replace(old, new) } else { text.replacen(old, new, 1) };
+            }
+            match fs::write(&p, text.as_bytes()) {
+                Ok(()) => json!({ "ok": true, "path": rel_display(roots, idx, &p), "edits": edits.len(), "bytes": text.len() }),
+                Err(e) => fail(format!("Could not write {}: {}", rel_display(roots, idx, &p), e)),
+            }
+        }
+        "fs.search" => {
+            let query = arg_str(a, "query").unwrap_or_default();
+            let glob = arg_str(a, "glob").unwrap_or_default();
+            if query.trim().is_empty() && glob.trim().is_empty() {
+                return fail("Give a text to search (query) or a file pattern (glob)");
+            }
+            let case = arg_bool(a, "case_sensitive");
+            let q = if case { query.clone() } else { query.to_lowercase() };
+            let scopes: Vec<(PathBuf, usize)> = match arg_str(a, "path") {
+                Some(p) if !p.trim().is_empty() => match resolve_in_roots(roots, &p, false) {
+                    Ok(x) => vec![x],
+                    Err(e) => return fail(e),
+                },
+                _ => roots.iter().enumerate().map(|(i, r)| (root_canonical(r), i)).collect(),
+            };
+            let mut hits: Vec<Value> = Vec::new();
+            let mut files_seen = 0usize;
+            'outer: for (dir, idx) in scopes {
+                let mut all = Vec::new();
+                walk(&dir, 0, 12, &mut all, 50_000);
+                for (p, is_dir, len) in all {
+                    if is_dir {
+                        continue;
+                    }
+                    let rel = rel_display(roots, idx, &p);
+                    let in_root = if rel.starts_with('@') { rel.split_once('/').map(|(_, r)| r).unwrap_or(&rel) } else { rel.as_str() };
+                    if !glob.trim().is_empty() && !glob_match(&glob, in_root) {
+                        continue;
+                    }
+                    files_seen += 1;
+                    if q.trim().is_empty() {
+                        hits.push(json!({ "path": rel, "bytes": len }));
+                    } else {
+                        if len > MAX_SEARCH_FILE_BYTES {
+                            continue;
+                        }
+                        let bytes = match fs::read(&p) {
+                            Ok(b) => b,
+                            Err(_) => continue,
+                        };
+                        if looks_binary(&bytes) {
+                            continue;
+                        }
+                        let text = String::from_utf8_lossy(&bytes);
+                        for (ln, line) in text.lines().enumerate() {
+                            let hay = if case { line.to_string() } else { line.to_lowercase() };
+                            if hay.contains(&q) {
+                                hits.push(json!({ "path": rel, "line": ln + 1, "text": line.trim().chars().take(200).collect::<String>() }));
+                                if hits.len() >= MAX_SEARCH_HITS {
+                                    break 'outer;
+                                }
+                            }
+                        }
+                    }
+                    if hits.len() >= MAX_SEARCH_HITS {
+                        break 'outer;
+                    }
+                }
+            }
+            json!({ "ok": true, "hits": hits, "files_seen": files_seen, "truncated": hits.len() >= MAX_SEARCH_HITS })
+        }
+        "fs.move" => {
+            let (from, fi) = match resolve_in_roots(roots, &arg_str(a, "from").unwrap_or_default(), true) {
+                Ok(x) => x,
+                Err(e) => return fail(e),
+            };
+            let (to, ti) = match resolve_in_roots(roots, &arg_str(a, "to").unwrap_or_default(), true) {
+                Ok(x) => x,
+                Err(e) => return fail(e),
+            };
+            if !from.exists() {
+                return fail(format!("It does not exist: {}", rel_display(roots, fi, &from)));
+            }
+            if is_system_folder(&from) {
+                return fail("A system or browser data folder is never moved");
+            }
+            if to.exists() && !arg_bool(a, "overwrite") {
+                return fail(format!("Something already exists there: {}", rel_display(roots, ti, &to)));
+            }
+            if let Some(parent) = to.parent() {
+                let _ = fs::create_dir_all(parent);
+            }
+            match fs::rename(&from, &to) {
+                Ok(()) => json!({ "ok": true, "from": rel_display(roots, fi, &from), "to": rel_display(roots, ti, &to) }),
+                Err(e) => fail(format!("Could not move it: {}", e)),
+            }
+        }
+        "fs.mkdir" => {
+            let (p, idx) = match resolve_in_roots(roots, &arg_str(a, "path").unwrap_or_default(), true) {
+                Ok(x) => x,
+                Err(e) => return fail(e),
+            };
+            match fs::create_dir_all(&p) {
+                Ok(()) => json!({ "ok": true, "path": rel_display(roots, idx, &p) }),
+                Err(e) => fail(format!("Could not create the folder: {}", e)),
+            }
+        }
+        "fs.trash" => {
+            let mut paths: Vec<String> = a
+                .get("paths")
+                .and_then(|v| v.as_array())
+                .map(|arr| arr.iter().filter_map(|x| x.as_str().map(|s| s.to_string())).collect())
+                .unwrap_or_default();
+            if let Some(p) = arg_str(a, "path") {
+                paths.push(p);
+            }
+            if paths.is_empty() {
+                return fail("Nothing to move to the trash");
+            }
+            if paths.len() > MASS_DELETE_LIMIT && !call.confirm {
+                return json!({ "ok": false, "requires_confirmation": true, "reason": format!("Moving {} items to the trash needs your confirmation", paths.len()) });
+            }
+            let stamp = crate::now_iso_utc().replace([':', '-'], "");
+            let mut moved = Vec::new();
+            for raw in paths {
+                let (p, idx) = match resolve_in_roots(roots, &raw, true) {
+                    Ok(x) => x,
+                    Err(e) => return fail(e),
+                };
+                let rc = root_canonical(&roots[idx]);
+                if p == rc {
+                    return fail("An authorized folder itself cannot go to the trash");
+                }
+                if is_system_folder(&p) {
+                    return fail("A system or browser data folder never goes to the trash");
+                }
+                let rel = p.strip_prefix(&rc).map(|x| x.to_path_buf()).unwrap_or_else(|_| PathBuf::from(p.file_name().unwrap_or_default()));
+                let dest = rc.join(TRASH_DIR).join(&stamp).join(&rel);
+                if let Some(parent) = dest.parent() {
+                    if let Err(e) = fs::create_dir_all(parent) {
+                        return fail(format!("Could not prepare the trash: {}", e));
+                    }
+                }
+                if let Err(e) = fs::rename(&p, &dest) {
+                    return fail(format!("Could not move {} to the trash: {}", rel_display(roots, idx, &p), e));
+                }
+                moved.push(json!({ "path": rel_display(roots, idx, &p), "trash": rel_display(roots, idx, &dest) }));
+            }
+            json!({ "ok": true, "moved": moved })
+        }
+        "shell.run" => {
+            let raw = arg_str(a, "command").unwrap_or_default();
+            let raw = raw.trim();
+            if raw.is_empty() {
+                return fail("The command is empty");
+            }
+            let args: Vec<String> = a
+                .get("args")
+                .and_then(|v| v.as_array())
+                .map(|arr| arr.iter().filter_map(|x| x.as_str().map(|s| s.to_string())).collect())
+                .unwrap_or_default();
+            if let Some(reason) = crate::check_destructive_command(raw, &args) {
+                return fail(format!("Blocked: {}", reason));
+            }
+            if mentions_protected(&format!("{} {}", raw, args.join(" "))) {
+                return fail("Blocked: the command names a protected place (keys, tokens, browser data or .env)");
+            }
+            let confirm_reason = crate::command_requires_confirmation(raw, &args).or_else(|| local_confirmation_reason(raw, &args, supervised));
+            if let Some(reason) = confirm_reason {
+                if !call.confirm {
+                    return json!({ "ok": false, "requires_confirmation": true, "reason": reason, "command": format!("{} {}", raw, args.join(" ")).trim() });
+                }
+            }
+            let (cwd, _) = match resolve_in_roots(roots, &arg_str(a, "cwd").unwrap_or_default(), false) {
+                Ok(x) => x,
+                Err(e) => return fail(e),
+            };
+            if !cwd.is_dir() {
+                return fail("The working folder does not exist");
+            }
+            let timeout = arg_u64(a, "timeout_s").unwrap_or(DEFAULT_TIMEOUT_S);
+            run_process(shell_command(raw, &args), &cwd, timeout, call.run_id.clone()).await
+        }
+        "cli.run" => {
+            let bridge = arg_str(a, "bridge").unwrap_or_default();
+            let prompt = arg_str(a, "prompt").unwrap_or_default();
+            let agent = arg_bool(a, "agent");
+            let bin = match find_cli(&bridge) {
+                Some(b) => b,
+                None => return fail(format!("The {} CLI is not installed on this computer", bridge)),
+            };
+            if prompt.trim().is_empty() {
+                return fail("The prompt for the CLI is empty");
+            }
+            if agent && !call.confirm {
+                return json!({ "ok": false, "requires_confirmation": true,
+                               "reason": format!("The {} agent will run its own commands in this folder without asking", bridge) });
+            }
+            let args = match cli_args_stdin(&bridge, agent) {
+                Ok(x) => x,
+                Err(e) => return fail(e),
+            };
+            let (cwd, _) = match resolve_in_roots(roots, &arg_str(a, "cwd").unwrap_or_default(), agent) {
+                Ok(x) => x,
+                Err(e) => return fail(e),
+            };
+            let timeout = arg_u64(a, "timeout_s").unwrap_or(MAX_TIMEOUT_S);
+            let mut v = run_process_io(crate::build_tokio_process_command(&bin, &args), &cwd, timeout, call.run_id.clone(), MAX_OUT_BYTES, Some(prompt)).await;
+            v["bridge"] = json!(bridge);
+            v["agent"] = json!(agent);
+            v
+        }
+        "app.open" => {
+            let (p, idx) = match resolve_in_roots(roots, &arg_str(a, "path").unwrap_or_default(), false) {
+                Ok(x) => x,
+                Err(e) => return fail(e),
+            };
+            let app = arg_str(a, "app").unwrap_or_else(|| "default".to_string());
+            match open_with(&app, &p) {
+                Ok(()) => json!({ "ok": true, "opened": rel_display(roots, idx, &p), "app": app }),
+                Err(e) => fail(e),
+            }
+        }
+        "tools.detect" => detect_tools().await,
+        other => fail(format!("Unknown tool: {}", other)),
+    }
+}
+
+// ---------------------------------------------------------------- Tauri commands
+
+fn current_roots(app: &AppHandle, state: &State<'_, DesktopState>) -> Vec<HandRoot> {
+    let perm = crate::read_local_pc_permission(app);
+    let session = state.workspace_dir.lock().ok().and_then(|g| g.clone());
+    roots_from_permission(&perm, session)
+}
+
+#[tauri::command]
+pub async fn hands_exec(app: AppHandle, state: State<'_, DesktopState>, call: HandCall) -> Result<Value, String> {
+    let perm = crate::read_local_pc_permission(&app);
+    if !perm.granted && call.tool != "tools.detect" {
+        return Err("Local PC permission has not been granted yet. Enable it in Connections → My PC.".to_string());
+    }
+    let roots = current_roots(&app, &state);
+    Ok(exec_call(&roots, &call).await)
+}
+
+/// One model turn of My PC's loop, cancellable by its run id (Pause / Stop): a signed-in CLI, the person's own key, OAuth,
+/// Ollama or LM Studio, all on this computer. Nothing here goes to NEO's server but the turn's text.
+#[derive(Debug, Clone, Deserialize)]
+pub struct HandModel {
+    pub provider: String,
+    #[serde(default)]
+    pub model: String,
+    #[serde(default)]
+    pub system: String,
+    pub prompt: String,
+    #[serde(default)]
+    pub max_tokens: Option<u32>,
+    #[serde(default)]
+    pub run_id: Option<String>,
+}
+
+#[tauri::command]
+pub async fn hands_model(app: AppHandle, state: State<'_, DesktopState>, req: HandModel) -> Result<Value, String> {
+    let pid = req.provider.trim().to_lowercase();
+    let run_id = req.run_id.clone().filter(|s| !s.trim().is_empty());
+    if let Some(bridge) = pid.strip_prefix("cli:") {
+        let cwd = current_roots(&app, &state).first().map(|r| r.path.clone());
+        let text = cli_as_model_run(bridge, &req.system, &req.prompt, cwd, run_id).await?;
+        return Ok(json!({ "ok": true, "text": text, "provider": format!("cli:{}", bridge), "model": bridge }));
+    }
+    let step = crate::LocalStepRequest {
+        provider: req.provider.clone(),
+        model: req.model.clone(),
+        system: req.system.clone(),
+        prompt: req.prompt.clone(),
+        max_tokens: req.max_tokens,
+        reasoning_effort: None,
+        candidates: None,
+    };
+    let Some(id) = run_id else {
+        return crate::execute_local_model_step_inner(step).await;
+    };
+    let notify = Arc::new(tokio::sync::Notify::new());
+    if let Ok(mut m) = running().lock() {
+        m.insert(id.clone(), notify.clone());
+    }
+    let out = tokio::select! {
+        r = crate::execute_local_model_step_inner(step) => r,
+        _ = notify.notified() => Err("cancelled".to_string()),
+    };
+    if let Ok(mut m) = running().lock() {
+        m.remove(&id);
+    }
+    out
+}
+
+/// A folder picked for «several folders» (the dialog only: it changes no permission until set_local_pc_access saves the list).
+#[tauri::command]
+pub async fn hands_pick_folder(app: AppHandle) -> Result<Option<String>, String> {
+    use tauri_plugin_dialog::DialogExt;
+    let mut builder = app.dialog().file();
+    if let Some(h) = home_dir() {
+        builder = builder.set_directory(h);
+    }
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    builder.pick_folder(move |picked| {
+        let _ = tx.send(picked);
+    });
+    let picked = rx.await.map_err(|_| "Folder picker closed unexpectedly".to_string())?;
+    match picked {
+        None => Ok(None),
+        Some(fp) => {
+            let p = fp.into_path().map_err(|e| format!("Could not resolve selected folder path: {}", e))?;
+            if is_excluded(&p) {
+                return Err(format!("NEO never touches this folder (protected): {}", p.display()));
+            }
+            Ok(Some(crate::clean_display_path(&p)))
+        }
+    }
+}
+
+#[tauri::command]
+pub fn hands_cancel(run_id: String) -> Result<bool, String> {
+    Ok(cancel_run(run_id.trim()))
+}
+
+#[tauri::command]
+pub fn hands_roots(app: AppHandle, state: State<'_, DesktopState>) -> Result<Value, String> {
+    let perm = crate::read_local_pc_permission(&app);
+    let roots = current_roots(&app, &state);
+    Ok(json!({
+        "granted": perm.granted,
+        "access": if perm.access.is_empty() { "folder" } else { perm.access.as_str() },
+        "roots": roots.iter().map(|r| json!({ "path": crate::clean_display_path(&r.path), "write": r.write })).collect::<Vec<_>>(),
+        "excluded": [".ssh", ".gnupg", ".aws", "browser profiles and cookies", "keychains", "Credentials", ".env", "NEO data"],
+    }))
+}
+
+/// One folder («folder»), several («folders», each read-write or read-only) or the whole home folder («home»).
+#[tauri::command]
+pub fn set_local_pc_access(app: AppHandle, access: String, roots: Option<Vec<AuthorizedRoot>>) -> Result<LocalPcPermissionState, String> {
+    let access = access.trim().to_lowercase();
+    if !matches!(access.as_str(), "folder" | "folders" | "home") {
+        return Err(format!("Unknown access mode: {}", access));
+    }
+    let path = crate::permission_file_path_checked(&app)?;
+    let mut next = crate::read_permission_at(&path);
+    let mut clean: Vec<AuthorizedRoot> = Vec::new();
+    for r in roots.unwrap_or_default() {
+        let p = PathBuf::from(r.path.trim());
+        if !p.is_dir() {
+            return Err(format!("This folder does not exist: {}", r.path));
+        }
+        if is_excluded(&p) {
+            return Err(format!("NEO never touches this folder (protected): {}", r.path));
+        }
+        let mode = if r.mode == "ro" { "ro" } else { "rw" };
+        let display = crate::clean_display_path(&p);
+        if !clean.iter().any(|c| c.path == display) {
+            clean.push(AuthorizedRoot { path: display, mode: mode.to_string() });
+        }
+    }
+    if access == "folders" && clean.is_empty() {
+        return Err("Add at least one folder".to_string());
+    }
+    if access == "home" && home_dir().is_none() {
+        return Err("The home folder could not be found on this computer".to_string());
+    }
+    next.access = access.clone();
+    if access == "folders" {
+        if next.workspace_dir.is_none() {
+            next.workspace_dir = clean.first().map(|c| c.path.clone());
+        }
+        next.roots = clean;
+    }
+    if !next.granted {
+        next.granted = true;
+        next.granted_at = Some(crate::now_iso_utc());
+        next.revoked_at = None;
+    }
+    crate::persist_permission_at(&path, &next)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tmp(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("neo_hands_{}_{}", name, std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    fn call(tool: &str, args: Value) -> HandCall {
+        HandCall { tool: tool.to_string(), args, run_id: None, mode: Some("autonomous".into()), confirm: false, needs_confirm: None }
+    }
+
+    #[test]
+    fn resolve_stays_inside_and_blocks_protected() {
+        let d = tmp("resolve");
+        let roots = vec![HandRoot { path: d.clone(), write: true }];
+        assert!(resolve_in_roots(&roots, "a/b.txt", true).is_ok());
+        assert!(resolve_in_roots(&roots, "../outside.txt", false).is_err());
+        assert!(resolve_in_roots(&roots, ".env", false).is_err());
+        assert!(resolve_in_roots(&roots, ".ssh/id", false).is_err());
+        assert!(resolve_in_roots(&[], "x", false).is_err());
+        let ro = vec![HandRoot { path: d.clone(), write: false }];
+        assert!(resolve_in_roots(&ro, "x.txt", true).is_err());
+        assert!(resolve_in_roots(&ro, "x.txt", false).is_ok());
+    }
+
+    #[test]
+    fn several_roots_by_reference() {
+        let a = tmp("ra");
+        let b = tmp("rb");
+        let roots = vec![HandRoot { path: a, write: true }, HandRoot { path: b.clone(), write: true }];
+        let (p, idx) = resolve_in_roots(&roots, "@1/n.md", true).unwrap();
+        assert_eq!(idx, 1);
+        assert!(p.starts_with(fs::canonicalize(&b).unwrap()));
+        assert!(resolve_in_roots(&roots, "@7/n.md", true).is_err());
+    }
+
+    #[test]
+    fn glob_rules() {
+        assert!(glob_match("*.rs", "src/lib.rs"));
+        assert!(glob_match("src/**/*.ts", "src/a/b/c.ts"));
+        assert!(glob_match("src/**/*.ts", "src/c.ts"));
+        assert!(!glob_match("src/*.ts", "src/a/c.ts"));
+        assert!(glob_match("te?t.md", "docs/test.md"));
+    }
+
+    #[test]
+    fn confirmation_rules() {
+        assert!(local_confirmation_reason("rm", &["-rf".into(), "build".into()], false).is_some());
+        assert!(local_confirmation_reason("git reset --hard", &[], false).is_some());
+        assert!(local_confirmation_reason("git", &["push".into()], false).is_some());
+        assert!(local_confirmation_reason("npm", &["install".into(), "-g".into(), "x".into()], true).is_some());
+        assert!(local_confirmation_reason("npm", &["install".into(), "-g".into(), "x".into()], false).is_none());
+        assert!(local_confirmation_reason("npm", &["test".into()], true).is_none());
+    }
+
+    #[test]
+    fn clip_keeps_head_and_tail() {
+        let raw = "a".repeat(100) + &"b".repeat(100);
+        let (s, cut) = clip_output(raw.as_bytes(), 50);
+        assert!(cut);
+        assert!(s.starts_with("aaa") && s.ends_with("bbb"));
+    }
+
+    #[test]
+    fn review_fixes_protected_commands_and_stdin_args() {
+        assert!(mentions_protected("type C:/Users/x/.ssh/id_rsa"));
+        assert!(mentions_protected("cat ~/.git-credentials"));
+        assert!(mentions_protected("cat .env.local"));
+        assert!(mentions_protected("copy x \\.codex\\auth.json"));
+        assert!(!mentions_protected("npm run build"));
+        assert!(!mentions_protected("git status"));
+        assert!(is_excluded(Path::new("C:/Users/x/.npmrc")));
+        assert!(is_excluded(Path::new("/home/x/.config/gh/hosts.yml")));
+        assert!(is_system_folder(Path::new("C:/Users/x/AppData")));
+        assert!(!is_system_folder(Path::new("C:/Users/x/Documents/site")));
+        assert_eq!(cli_args_stdin("claude", false).unwrap(), vec!["-p".to_string()]);
+        assert_eq!(cli_args_stdin("codex", false).unwrap().last().unwrap(), "-");
+        assert!(cli_args_stdin("other", false).is_err());
+    }
+
+    #[tokio::test]
+    async fn server_confirmation_and_agent_runs_ask_first() {
+        let d = tmp("hands_confirm");
+        let roots = vec![HandRoot { path: d.clone(), write: true }];
+        let mut c = call("fs.list", json!({}));
+        c.needs_confirm = Some("Outside your folders".into());
+        assert_eq!(exec_call(&roots, &c).await["requires_confirmation"], true);
+        c.confirm = true;
+        assert_eq!(exec_call(&roots, &c).await["ok"], true);
+        let blocked = exec_call(&roots, &call("shell.run", json!({ "command": "type .env" }))).await;
+        assert_eq!(blocked["ok"], false);
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn excluded_paths() {
+        assert!(is_excluded(Path::new("C:/Users/x/.ssh/id_rsa")));
+        assert!(is_excluded(Path::new("/home/x/proj/.env.local")));
+        assert!(is_excluded(Path::new("C:/Users/x/AppData/Local/Google/Chrome/User Data/Default")));
+        assert!(!is_excluded(Path::new("C:/Users/x/proj/.neo-papelera/x")));
+        assert!(!is_excluded(Path::new("C:/Users/x/proj/src/env.ts")));
+    }
+
+    #[tokio::test]
+    async fn files_write_edit_search_trash() {
+        let d = tmp("files");
+        let roots = vec![HandRoot { path: d.clone(), write: true }];
+        let w = exec_call(&roots, &call("fs.write", json!({"path": "src/a.txt", "content": "hola\nmundo\n"}))).await;
+        assert_eq!(w["ok"], true, "{}", w);
+        let e = exec_call(&roots, &call("fs.edit", json!({"path": "src/a.txt", "old": "mundo", "new": "NEO"}))).await;
+        assert_eq!(e["ok"], true, "{}", e);
+        let r = exec_call(&roots, &call("fs.read", json!({"path": "src/a.txt"}))).await;
+        assert_eq!(r["content"], "hola\nNEO\n");
+        let dup = exec_call(&roots, &call("fs.write", json!({"path": "b.txt", "content": "x x"}))).await;
+        assert_eq!(dup["ok"], true);
+        let e2 = exec_call(&roots, &call("fs.edit", json!({"path": "b.txt", "old": "x", "new": "y"}))).await;
+        assert_eq!(e2["ok"], false);
+        let s = exec_call(&roots, &call("fs.search", json!({"query": "neo"}))).await;
+        assert_eq!(s["hits"].as_array().unwrap().len(), 1, "{}", s);
+        let g = exec_call(&roots, &call("fs.search", json!({"glob": "*.txt"}))).await;
+        assert_eq!(g["hits"].as_array().unwrap().len(), 2, "{}", g);
+        let l = exec_call(&roots, &call("fs.list", json!({"depth": 2}))).await;
+        assert!(l["entries"].as_array().unwrap().len() >= 3);
+        let t = exec_call(&roots, &call("fs.trash", json!({"path": "b.txt"}))).await;
+        assert_eq!(t["ok"], true, "{}", t);
+        assert!(!d.join("b.txt").exists());
+        assert!(d.join(TRASH_DIR).is_dir());
+        let m = exec_call(&roots, &call("fs.move", json!({"from": "src/a.txt", "to": "docs/a.txt"}))).await;
+        assert_eq!(m["ok"], true, "{}", m);
+        let many: Vec<String> = (0..25).map(|i| format!("f{}.txt", i)).collect();
+        let big = exec_call(&roots, &call("fs.trash", json!({"paths": many}))).await;
+        assert_eq!(big["requires_confirmation"], true);
+    }
+
+    #[tokio::test]
+    async fn shell_runs_and_cancels() {
+        let d = tmp("shell");
+        let roots = vec![HandRoot { path: d.clone(), write: true }];
+        let r = exec_call(&roots, &call("shell.run", json!({"command": "echo neo-hands"}))).await;
+        assert_eq!(r["ok"], true, "{}", r);
+        assert!(r["stdout"].as_str().unwrap().contains("neo-hands"));
+        let blocked = exec_call(&roots, &call("shell.run", json!({"command": "git", "args": ["push"]}))).await;
+        assert_eq!(blocked["requires_confirmation"], true);
+        #[cfg(windows)]
+        let long = json!({"command": "ping -n 30 127.0.0.1", "timeout_s": 60});
+        #[cfg(not(windows))]
+        let long = json!({"command": "sleep 30", "timeout_s": 60});
+        let mut c = call("shell.run", long);
+        c.run_id = Some("t-cancel".into());
+        let roots2 = roots.clone();
+        let h = tokio::spawn(async move { exec_call(&roots2, &c).await });
+        tokio::time::sleep(Duration::from_millis(800)).await;
+        assert!(cancel_run("t-cancel"));
+        let res = h.await.unwrap();
+        assert_eq!(res["ended"], "cancelled", "{}", res);
+        let t = exec_call(&roots, &call("shell.run", json!({"command": if cfg!(windows) { "ping -n 10 127.0.0.1" } else { "sleep 10" }, "timeout_s": 1}))).await;
+        assert_eq!(t["ended"], "timed_out", "{}", t);
+    }
+
+    #[test]
+    fn cli_arguments() {
+        assert_eq!(cli_args("claude", "hola", false).unwrap(), vec!["-p", "hola"]);
+        assert!(cli_args("codex", "x", true).unwrap().contains(&"--full-auto".to_string()));
+        assert!(cli_args("antigravity-acp", "x", false).is_err());
+        assert!(cli_args("claude", "  ", false).is_err());
+    }
+}

@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="ic_launcher_background">#15120F</color>
+    <color name="splash_background">#15120F</color>
+    <color name="neo_copper">#E0732A</color>
+    <color name="neo_snow">#F8F4EF</color>
+</resources>

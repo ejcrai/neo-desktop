@@ -1,0 +1,3 @@
+-keep class app.tauri.** { *; }
+-keep class cloud.neo.mobile.** { *; }
+-dontwarn kotlin.**

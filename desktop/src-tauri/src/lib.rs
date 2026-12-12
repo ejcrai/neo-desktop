@@ -107,6 +107,15 @@ pub struct DesktopState {
     pub oauth_pending: Mutex<HashMap<String, Arc<PendingOAuthEntry>>>,
     pub latest_oauth_state: Mutex<Option<String>>,
     pub last_update_info: Mutex<Option<AppUpdateInfo>>,
+    /// v10.9.1 · true while a My PC job runs here: an automatic update waits for it instead of restarting the app mid-job
+    pub busy: std::sync::atomic::AtomicBool,
+}
+
+/// v10.9.1 · the web tells the app when a My PC job runs and when nothing does.
+#[tauri::command]
+fn desktop_set_busy(state: State<'_, DesktopState>, busy: bool) -> bool {
+    state.busy.store(busy, std::sync::atomic::Ordering::SeqCst);
+    busy
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -436,6 +445,15 @@ fn persist_permission_at(
                     e
                 )
             })?;
+        }
+        // v10.9.1 · a copy in ~/.neo (best effort): if an update or a reinstall empties the app's data folder,
+        // My PC's permission is read back from there instead of being lost
+        let mirror = home_fallback_dir();
+        if parent != mirror.as_path() {
+            if fs::create_dir_all(&mirror).is_ok() {
+                let _ = fs::write(mirror.join(LOCAL_PC_PERMISSION_FILE), &body);
+                let _ = fs::write(mirror.join(PC_PERMISSION_ALIAS_FILE), &body);
+            }
         }
     }
     Ok(next.clone())
@@ -3443,7 +3461,8 @@ pub fn build_official_cli_args(bridge_id: &str, prompt: &str) -> Result<Vec<Stri
     }
     match bridge_id {
         "claude" => Ok(vec!["-p".to_string(), trimmed.to_string()]),
-        "codex" => Ok(vec!["exec".to_string(), trimmed.to_string()]),
+        // v10.9.1 · outside a git folder Codex refuses to run without this flag (the «Run» of the bridge test did nothing)
+        "codex" => Ok(vec!["exec".to_string(), "--skip-git-repo-check".to_string(), trimmed.to_string()]),
         "gemini" => Ok(vec!["-p".to_string(), trimmed.to_string()]),
         _ => Err(format!("Unsupported official CLI bridge: {}", bridge_id)),
     }
@@ -3510,6 +3529,7 @@ async fn run_official_cli_bridge(
     if let Some(dir) = cwd_dir {
         cmd.current_dir(dir);
     }
+    cmd.stdin(std::process::Stdio::null());   // v10.9.1 · a CLI that waits for input never hangs the test
     // Never read, extract, or override the user's official CLI OAuth session; rely strictly on local CLI session.
     let out_res = tokio::time::timeout(Duration::from_secs(120), cmd.output()).await;
     ACTIVE_LOCAL_TASKS.fetch_sub(1, Ordering::SeqCst);
@@ -4356,6 +4376,7 @@ pub fn run() {
             oauth_pending: Mutex::new(HashMap::new()),
             latest_oauth_state: Mutex::new(None),
             last_update_info: Mutex::new(None),
+            busy: std::sync::atomic::AtomicBool::new(false),
         })
         .manage(browser::BrowserTabs::default())   // Etapa 4: pestañas web nativas del Navegador NEO
         .plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
@@ -4427,6 +4448,21 @@ pub fn run() {
                                 None,
                                 update.body.as_deref(),
                             );
+                            // v10.9.1 · never in the middle of a My PC job: wait until nothing runs (the person can still
+                            // install it by hand from the update notice, which says that a job is running)
+                            let mut waited = 0u32;
+                            while handle.state::<DesktopState>().busy.load(std::sync::atomic::Ordering::SeqCst) {
+                                if waited == 0 {
+                                    emit_update_status(&handle, "waiting_job", Some(&target_ver), None, None);
+                                }
+                                waited = waited.saturating_add(1);
+                                tokio::time::sleep(Duration::from_secs(15)).await;
+                            }
+                            // a short grace period so a job that is about to start a new turn is not cut either
+                            tokio::time::sleep(Duration::from_secs(5)).await;
+                            if handle.state::<DesktopState>().busy.load(std::sync::atomic::Ordering::SeqCst) {
+                                return;
+                            }
                             let h_dl = handle.clone();
                             let v_dl = target_ver.clone();
                             let h_fin = handle.clone();
@@ -4562,6 +4598,7 @@ pub fn run() {
             hands::hands_model,
             hands::hands_pick_folder,
             hands::hands_roots,
+            desktop_set_busy,
             hands::set_local_pc_access,
             browser::app_profile,
             apps_window::app_window_open,
@@ -4903,7 +4940,7 @@ mod tests {
         );
         assert_eq!(
             build_official_cli_args("codex", "hi").unwrap(),
-            vec!["exec".to_string(), "hi".to_string()]
+            vec!["exec".to_string(), "--skip-git-repo-check".to_string(), "hi".to_string()]
         );
         assert_eq!(
             build_official_cli_args("gemini", "hi").unwrap(),

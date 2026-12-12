@@ -20,8 +20,8 @@ android {
         applicationId = "cloud.neo.mobile"
         minSdk = 26
         targetSdk = 35
-        versionCode = (System.getenv("ANDROID_VERSION_CODE")?.toIntOrNull()) ?: 10800
-        versionName = System.getenv("ANDROID_VERSION_NAME") ?: "10.8.0"
+        versionCode = (System.getenv("ANDROID_VERSION_CODE")?.toIntOrNull()) ?: 10900
+        versionName = System.getenv("ANDROID_VERSION_NAME") ?: "10.9.0"
 
         ndk {
             abiFilters += listOf("arm64-v8a", "armeabi-v7a", "x86_64")

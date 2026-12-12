@@ -1,0 +1,2 @@
+import{I as r}from"./chunk-FRQAFYA3.js";function o(e=""){let t=String(typeof window<"u"&&window.NEO_CONFIG?.studio||"https://getneostudio.pages.dev").trim(),n=/\.html?$/i.test(t)?t.replace(/\/[^/]*$/,""):t.replace(/\/+$/,"");return e?`${n}/${e.replace(/^\/+/,"")}`:`${n}/`}var s=e=>e==null?"\u2014":`$${Number(e).toLocaleString(r()==="es"?"es-MX":"en-US",{maximumFractionDigits:0})}`;export{o as a,s as b};
+//# sourceMappingURL=chunk-EL5I3QS7.js.map

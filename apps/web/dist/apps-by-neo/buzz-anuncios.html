@@ -34,6 +34,10 @@ button,input,select,textarea{font:inherit;color:inherit}
 .col{background:var(--panel);border-right:1px solid var(--line);padding:16px;overflow:auto}
 .col.r{border-right:0;border-left:1px solid var(--line)}
 .center{padding:16px 24px 32px;min-width:0}
+.blankc{display:none;border:2px dashed color-mix(in srgb,var(--acc,#6b5cff) 40%,transparent);border-radius:18px;padding:28px 20px;text-align:center;margin:8px 0 16px}
+.blankc b{display:block;font-size:17px;margin-bottom:6px}.blankc p{margin:0 0 12px;opacity:.75}
+.blankc .lnk{background:none;border:0;color:inherit;text-decoration:underline;cursor:pointer;font:inherit;font-size:13px;opacity:.8;margin-top:10px}
+html.blank .blankc{display:block}html.blank #stage,html.blank #abCard,html.blank #mStage{display:none}
 .colh{display:flex;align-items:center;justify-content:space-between;margin:0 0 12px}
 .colh h2{margin:0;font-size:13px;font-weight:700;letter-spacing:.02em;text-transform:uppercase;color:var(--tx2)}
 .step{border:1px solid var(--line);border-radius:var(--r);margin-bottom:12px;background:var(--panel);overflow:hidden}
@@ -341,6 +345,7 @@ textarea.tx:focus{background:#fff}
    <button class="btn ai" id="nRev" type="button" style="margin-left:auto"></button>
   </div>
   <div class="nout" id="revOut" aria-live="polite"></div>
+  <div class="blankc" id="blankc"><b id="bkT"></b><p id="bkS"></p><button class="btn" id="bkUp" type="button"></button><br><button class="lnk" id="bkEx" type="button"></button></div>
   <div id="stage"></div>
   <section class="card ab" id="abCard" aria-labelledby="abT">
    <div class="abh"><h2 id="abT"></h2><p id="abP"></p><button class="btn sm" id="bRegen" type="button"></button><button class="btn sm ai" id="nVar" type="button"></button></div>
@@ -371,7 +376,7 @@ textarea.tx:focus{background:#fff}
 </div></div>
 <div class="mshell m" id="mshell">
  <div class="mbar m"><div class="mark" aria-hidden="true">B</div><div class="mt"><small id="mKick"></small><b id="mName"></b></div><button class="btn" id="mPrefs" type="button"></button></div>
- <div class="mstage m" id="mStageWrap"><div id="mStage" aria-live="polite"></div></div>
+ <div class="mstage m" id="mStageWrap"><div class="blankc" id="mBlankc" style="margin:16px"><b data-bk="bkT"></b><p data-bk="bkS"></p><button class="btn" type="button" data-bk="bkUp" id="mBkUp"></button><br><button class="lnk" type="button" data-bk="bkEx" id="mBkEx"></button></div><div id="mStage" aria-live="polite"></div></div>
  <nav class="mtabs" role="tablist" id="mTabs"></nav>
 </div>
 <section class="sheet m" id="sheet" aria-labelledby="shT" role="dialog">
@@ -388,7 +393,8 @@ let lang='es';
 const T={
 es:{tabs:{camp:'Campaña',design:'Diseño',ab:'A/B',exp:'Exportar'},export:'Exportar',cam:'Cámara',gal:'Galería',shareOne:'Compartir esta ubicación',allPngM:'Descargar todas las ubicaciones',hint:'Desliza para cambiar de ubicación · mantén presionado para exportar',shared:'Compartido',kick:'App by NEO · BUZZ',name:'BUZZ Anuncios',promise:'Anuncios para Facebook, Instagram y TikTok listos para rotar, con sus variantes A/B.',
 prefs:'Mi marca',csv:'CSV de variantes',all:'Descargar PNG',camp:'Campaña',reset:'Ejemplo',s1:'Producto',s2:'Oferta',s3:'Objetivo',s4:'Ubicaciones',
-dropT:'Sube o suelta la foto',dropS:'PNG, JPG o WebP · usamos la de ejemplo',dropS2:'Foto propia cargada · clic para cambiar',prod:'Producto',offer:'Oferta',price:'Precio',old:'Precio antes',cta:'Botón (CTA)',quote:'Testimonio',aud:'Público',
+bkT:'Empieza con tu producto',bkS:'Escribe qué vendes o sube su foto: los anuncios aparecen aquí.',bkUp:'Subir foto',bkEx:'Cargar ejemplo',
+dropT:'Sube o suelta la foto',dropS:'PNG, JPG o WebP',dropS2:'Foto propia cargada · clic para cambiar',prod:'Producto',offer:'Oferta',price:'Precio',old:'Precio antes',cta:'Botón (CTA)',quote:'Testimonio',aud:'Público',
 obj:{sales:'Ventas',messages:'Mensajes de WhatsApp',visits:'Visitas',followers:'Seguidores'},
 ctas:{shop:'Comprar',order:'Pedir ahora',message:'Enviar mensaje',learn:'Más información',directions:'Cómo llegar',book:'Reservar',follow:'Seguir'},
 view:{grid:'Ubicaciones',cmp:'Comparar titulares'},
@@ -412,7 +418,8 @@ def:{product:'Latte de vainilla',offer:'2x1 en lattes de 4 a 6 pm',price:'$45',o
 },
 en:{tabs:{camp:'Campaign',design:'Design',ab:'A/B',exp:'Export'},export:'Export',cam:'Camera',gal:'Gallery',shareOne:'Share this placement',allPngM:'Download every placement',hint:'Swipe to change placement · long-press to export',shared:'Shared',kick:'App by NEO · BUZZ',name:'BUZZ Ads',promise:'Ads for Facebook, Instagram and TikTok ready to rotate, with their A/B variants.',
 prefs:'My brand',csv:'Copy CSV',all:'Download PNG',camp:'Campaign',reset:'Example',s1:'Product',s2:'Offer',s3:'Objective',s4:'Placements',
-dropT:'Upload or drop the photo',dropS:'PNG, JPG or WebP · using the sample',dropS2:'Your photo is loaded · click to change',prod:'Product',offer:'Offer',price:'Price',old:'Was',cta:'Button (CTA)',quote:'Testimonial',aud:'Audience',
+bkT:'Start with your product',bkS:'Write what you sell or upload its photo: the ads show up here.',bkUp:'Upload photo',bkEx:'Load example',
+dropT:'Upload or drop the photo',dropS:'PNG, JPG or WebP',dropS2:'Your photo is loaded · click to change',prod:'Product',offer:'Offer',price:'Price',old:'Was',cta:'Button (CTA)',quote:'Testimonial',aud:'Audience',
 obj:{sales:'Sales',messages:'WhatsApp messages',visits:'Store visits',followers:'Followers'},
 ctas:{shop:'Shop now',order:'Order now',message:'Send message',learn:'Learn more',directions:'Get directions',book:'Book now',follow:'Follow'},
 view:{grid:'Placements',cmp:'Compare headlines'},
@@ -445,10 +452,13 @@ const SWATCH=[['#5a3420','#f4b740'],['#1d3557','#e63946'],['#0f5132','#c6f432'],
 // ---------- state ----------
 const KEY='buzz-anuncios.v1';
 let S={};
-function fresh(){const d=T[lang].def;return{product:d.product,offer:d.offer,price:d.price,old:d.old,quote:d.quote,aud:d.aud,cta:'order',objective:'sales',tone:'direct',tpl:'bigprice',c1:'#5a3420',c2:'#f4b740',places:{fb:true,ig:true,story:true,tt:true},view:'grid',seed:0,heads:[],prims:[],descs:[],hSel:0,pSel:0,dSel:0,copySrc:'local',edited:false,
+function fresh(){const d=T[lang].def;return{product:d.product,offer:d.offer,price:d.price,old:d.old,quote:d.quote,aud:d.aud,cta:'order',objective:'sales',tone:'direct',tpl:'bigprice',c1:'#5a3420',c2:'#f4b740',places:{fb:true,ig:true,story:true,tt:true},view:'grid',seed:0,ex:false,heads:[],prims:[],descs:[],hSel:0,pSel:0,dSel:0,copySrc:'local',edited:false,
  pref:{brand:d.brand,web:d.web,c1:'#5a3420',c2:'#f4b740',logo:'',tone:'direct',cta:'order'}}}
 function save(){try{const o=Object.assign({},S);o.pref=Object.assign({},S.pref);if(o.pref.logo&&o.pref.logo.length>450000)o.pref.logo='';localStorage.setItem(KEY,JSON.stringify(o))}catch(e){}}
-function load(){S=fresh();try{const raw=localStorage.getItem(KEY);if(raw){const o=JSON.parse(raw);if(o&&typeof o==='object'){Object.keys(S).forEach(k=>{if(o[k]!==undefined)S[k]=o[k]});S.pref=Object.assign(fresh().pref,o.pref||{});S.places=Object.assign({fb:true,ig:true,story:true,tt:true},o.places||{})}}}catch(e){}
+function blankStart(){['product','offer','price','old','quote','aud'].forEach(k=>{S[k]=''});S.pref.brand='';S.pref.web='';S.ex=false}
+function isBlank(){return !S.ex&&!S.edited&&!photo&&!neoBg&&!String(S.product||'').trim()}
+function load(){S=fresh();let had=false;try{const raw=localStorage.getItem(KEY);had=!!raw;if(raw){const o=JSON.parse(raw);if(o&&typeof o==='object'){Object.keys(S).forEach(k=>{if(o[k]!==undefined)S[k]=o[k]});S.pref=Object.assign(fresh().pref,o.pref||{});S.places=Object.assign({fb:true,ig:true,story:true,tt:true},o.places||{})}}}catch(e){}
+ if(!had)blankStart();                                   // v10.9.0: the app opens empty; the example is one click away
  if(!S.heads.length)genLocal()}
 
 // ---------- local copy generator ----------
@@ -504,7 +514,9 @@ function drawSample(){const g=sample.getContext('2d'),W=1080;
 }
 drawSample();
 let photo=null,photoUrl='',neoBg=null,neoBgUrl='',logoImg=null;
-function src(){return neoBg||photo||sample}
+const plainC=document.createElement('canvas');plainC.width=plainC.height=1080;
+function plain(){const g=plainC.getContext('2d'),gr=g.createLinearGradient(0,0,1080,1080);gr.addColorStop(0,S.c2||'#f4b740');gr.addColorStop(1,S.c1||'#5a3420');g.fillStyle=gr;g.fillRect(0,0,1080,1080);return plainC}
+function src(){return neoBg||photo||(S.ex?sample:plain())}
 function loadImg(url){return new Promise((res,rej)=>{const im=new Image();if(/^https?:/i.test(url))im.crossOrigin='anonymous';im.onload=()=>res(im);im.onerror=rej;im.src=url})}
 function shrink(img,max,type){const iw=img.naturalWidth||img.width,ih=img.naturalHeight||img.height,s=Math.min(1,max/Math.max(iw,ih));const c=document.createElement('canvas');c.width=Math.round(iw*s);c.height=Math.round(ih*s);c.getContext('2d').drawImage(img,0,0,c.width,c.height);try{return c.toDataURL(type||'image/jpeg',.86)}catch(e){return ''}}
 function readFile(f){return new Promise((res,rej)=>{const r=new FileReader();r.onload=()=>res(r.result);r.onerror=rej;r.readAsDataURL(f)})}
@@ -648,7 +660,7 @@ function paintTpls(){TPLS.forEach(k=>{const el=document.querySelector(`canvas[da
 // ---------- static UI ----------
 function seg(el,keys,labels,cur,attr){el.innerHTML=keys.map(k=>`<button type="button" data-${attr}="${k}" aria-pressed="${cur===k}">${esc(labels[k])}</button>`).join('')}
 function renderStatic(){document.documentElement.lang=lang;
- const tx={kick:'kick',appName:'name',promise:'promise',hCamp:'camp',bReset:'reset',s1:'s1',s2:'s2',s3:'s3',s4:'s4',dropT:'dropT',lProd:'prod',lOffer:'offer',lPrice:'price',lOld:'old',lCta:'cta',lQuote:'quote',lAud:'aud',hLev:'lev',hTone:'tone',hTpl:'tpl',hCol:'col',hColS:'colS',lC1:'c1',lC2:'c2',abT:'abT',abP:'abP',bRegen:'regen',hHead:'head',hHeadS:'headS',hPrim:'prim',hPrimS:'primS',hDesc:'desc',hDescS:'descS',
+ const tx={bkT:'bkT',bkS:'bkS',bkUp:'bkUp',bkEx:'bkEx',kick:'kick',appName:'name',promise:'promise',hCamp:'camp',bReset:'reset',s1:'s1',s2:'s2',s3:'s3',s4:'s4',dropT:'dropT',lProd:'prod',lOffer:'offer',lPrice:'price',lOld:'old',lCta:'cta',lQuote:'quote',lAud:'aud',hLev:'lev',hTone:'tone',hTpl:'tpl',hCol:'col',hColS:'colS',lC1:'c1',lC2:'c2',abT:'abT',abP:'abP',bRegen:'regen',hHead:'head',hHeadS:'headS',hPrim:'prim',hPrimS:'primS',hDesc:'desc',hDescS:'descS',
   pT:'pT',plBrand:'pBrand',plWeb:'pWeb',plC1:'pC1',plC2:'pC2',plLogo:'pLogo',pLogoB:'pLogoB',pLogoX:'pLogoX',plTone:'pTone',plCta:'pCta',pRem:'pRem',pCancel:'cancel',pSave:'save'};
  Object.keys(tx).forEach(id=>{const e=document.getElementById(id);if(e)e.textContent=t(tx[id])});
  document.title=t('name')+' · App by NEO';
@@ -679,8 +691,9 @@ function renderAB(){
  document.querySelectorAll('textarea.tx').forEach(fit)}
 function fit(el){el.style.height='auto';el.style.height=el.scrollHeight+'px'}
 let raf=0;
-function render(){renderLevers();renderAB();renderStage();paintTpls();save()}
-function soft(){cancelAnimationFrame(raf);raf=requestAnimationFrame(()=>{renderStage();paintTpls();renderLevers();save()})}
+function blankUi(){document.documentElement.classList.toggle('blank',isBlank())}
+function render(){blankUi();renderLevers();renderAB();renderStage();paintTpls();save()}
+function soft(){cancelAnimationFrame(raf);raf=requestAnimationFrame(()=>{blankUi();renderStage();paintTpls();renderLevers();save()})}
 
 // ---------- events ----------
 function toast(m){const e=$('#toast');e.textContent=m;e.classList.add('on');clearTimeout(toast.tm);toast.tm=setTimeout(()=>e.classList.remove('on'),2400)}
@@ -709,7 +722,10 @@ $('#iCta').onchange=e=>{S.cta=e.target.value;soft()};
 $('#iOffer').addEventListener('change',()=>{if(S.copySrc==='local'){genLocal();renderAB();soft()}});
 $('#iProd').addEventListener('change',()=>{if(S.copySrc==='local'){genLocal();renderAB();soft()}});
 $('#bRegen').onclick=()=>{S.seed=(S.seed||0)+1;genLocal();render()};
-$('#bReset').onclick=()=>{const p=S.pref;S=fresh();S.pref=p;S.c1=p.c1;S.c2=p.c2;S.tone=p.tone;S.cta=p.cta;photo=null;photoUrl='';neoBg=null;neoBgUrl='';genLocal();render()};
+$('#bReset').onclick=()=>{const p=S.pref;S=fresh();S.pref=p;S.c1=p.c1;S.c2=p.c2;S.tone=p.tone;S.cta=p.cta;photo=null;photoUrl='';neoBg=null;neoBgUrl='';blankStart();genLocal();render()};
+$('#bkUp').onclick=$('#mBkUp').onclick=()=>$('#file').click();
+document.querySelectorAll('[data-bk]').forEach(e=>{e.textContent=t(e.dataset.bk)});
+$('#bkEx').onclick=$('#mBkEx').onclick=()=>{const keep=S.places;S=fresh();S.places=keep;S.ex=true;genLocal();render()};
 const drop=$('#drop'),fileIn=$('#file');
 drop.onclick=()=>fileIn.click();drop.onkeydown=e=>{if(e.key==='Enter'||e.key===' '){e.preventDefault();fileIn.click()}};
 ['dragenter','dragover'].forEach(n=>drop.addEventListener(n,e=>{e.preventDefault();drop.classList.add('over')}));
@@ -750,7 +766,7 @@ $('#pSave').onclick=async()=>{S.pref={brand:$('#pBrand').value.trim()||S.pref.br
 const inHost=window.parent!==window;let hostReady=inHost;const pending={},jobs={};
 function setAccent(k,v){if(/^#[0-9a-fA-F]{6}$/.test(v||''))document.documentElement.style.setProperty(k,v)}
 window.addEventListener('message',e=>{const d=e.data;if(!d||typeof d!=='object')return;
- if(d.neo==='app_hello'){hostReady=d.connected!==false;if(d.device==='mobile'||d.device==='desktop'){devLocked=true;setDevice(d.device)}setAccent('--acc',d.accent);setAccent('--acc2',d.accent2);const nl=d.lang==='en'?'en':'es';
+ if(d.neo==='app_hello'){if(d.prefill&&!window.__neoPre){window.__neoPre=1;var nt=String(d.prefill).slice(0,300),ne=document.getElementById('iProd');if(ne){ne.value=nt.slice(0,ne.maxLength>0?ne.maxLength:300);ne.dispatchEvent(new Event('input',{bubbles:true}))}else{var nb=document.createElement('div');nb.id='neoIntent';nb.setAttribute('role','status');nb.style.cssText='margin:8px 12px;padding:8px 12px;border-radius:10px;background:color-mix(in srgb,var(--acc,#E0732A) 14%,transparent);font:13px/1.35 system-ui,sans-serif';nb.textContent=nt;document.body.insertBefore(nb,document.body.firstChild)}}hostReady=d.connected!==false;if(d.device==='mobile'||d.device==='desktop'){devLocked=true;setDevice(d.device)}setAccent('--acc',d.accent);setAccent('--acc2',d.accent2);const nl=d.lang==='en'?'en':'es';
   if(nl!==lang){const wasDef=!S.edited;const oldDef=T[lang].def;lang=nl;if(wasDef){const nd=T[lang].def;['product','offer','price','old','quote','aud'].forEach(k=>S[k]=nd[k]);if(S.pref.brand===oldDef.brand){S.pref.brand=nd.brand;S.pref.web=nd.web}}if(S.copySrc==='local')genLocal();renderStatic();render()}else renderStatic()}
  else if(d.neo==='app_result'&&typeof d.id==='string'&&pending[d.id]){const p=pending[d.id];delete pending[d.id];clearTimeout(p.timer);p.finish();OB=p.box;
   if(!d.ok){out(`<span class="err">${esc(t('errPre')+String(d.error||''))}</span>`);return}

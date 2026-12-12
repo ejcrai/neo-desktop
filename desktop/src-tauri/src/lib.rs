@@ -10,6 +10,7 @@
 mod browser;
 mod hands;       // bloque 11 · las manos locales del bucle «cerebro en servidor ↔ manos en Rust»
 mod apps_window;   // Ola 2 · App NEO en su ventana dedicada
+mod bridge;        // v10.9.0 · Vía 2: puente opcional con una app abierta (apagado por defecto)
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -209,6 +210,12 @@ pub struct OfficialCliBridge {
     pub channel: Option<String>,
     #[serde(default)]
     pub error: Option<String>,
+    /// v10.9.0: where it was found: «path» (installed CLI) or «desktop_app» (the copy Claude Desktop / Codex Desktop bring inside)
+    #[serde(default)]
+    pub source: Option<String>,
+    /// v10.9.0: true signed in, false installed but not signed in, absent when the CLI cannot say
+    #[serde(default)]
+    pub signed_in: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -1788,6 +1795,17 @@ async fn probe_local_compute(app: AppHandle, state: State<'_, DesktopState>) -> 
         }
     }
 
+    // v10.9.0 · what each local model really can do (Ollama reports "capabilities": completion, vision, tools …)
+    let mut ollama_caps = serde_json::Map::new();
+    for name in ollama_models.iter().take(12) {
+        if let Ok(resp) = client.post("http://127.0.0.1:11434/api/show").json(&json!({ "model": name })).send().await {
+            if let Ok(body) = resp.json::<Value>().await {
+                let caps = body.get("capabilities").cloned().unwrap_or_else(|| json!([]));
+                ollama_caps.insert(name.clone(), caps);
+            }
+        }
+    }
+
     let lmstudio_ok = match client.get("http://127.0.0.1:1234/v1/models").send().await {
         Ok(r) => r.status().is_success(),
         Err(_) => false,
@@ -1933,6 +1951,7 @@ async fn probe_local_compute(app: AppHandle, state: State<'_, DesktopState>) -> 
             "connected": ollama_ok,
             "url": "http://127.0.0.1:11434",
             "models": ollama_models,
+            "capabilities": Value::Object(ollama_caps),
         },
         "lmstudio": {
             "connected": lmstudio_ok,
@@ -3195,6 +3214,60 @@ fn find_official_cli_binary(spec: &OfficialCliSpec) -> Option<PathBuf> {
     Some(hit)
 }
 
+/// v10.9.0: the CLI that Claude Desktop and Codex Desktop bring inside, newest version first. The search is bounded (known folders,
+/// at most 64 entries per level) and reads names only.
+///   Windows: %LOCALAPPDATA%\Claude-Data\claude_*\claude-code\<ver>\<hash>\claude.exe · %LOCALAPPDATA%\OpenAI\Codex\bin\<hash>\codex.exe
+///   macOS:   ~/Library/Application Support/Claude-Data/claude_*/claude-code/<ver>/<hash>/claude · /Applications/Codex.app/Contents/Resources/codex
+pub fn find_bundled_cli(id: &str) -> Option<PathBuf> {
+    fn subdirs(p: &Path) -> Vec<PathBuf> {
+        fs::read_dir(p).ok().map(|it| it.flatten().take(64).map(|e| e.path()).filter(|x| x.is_dir()).collect()).unwrap_or_default()
+    }
+    fn newest(c: Vec<PathBuf>) -> Option<PathBuf> {
+        c.into_iter()
+            .filter(|p| p.is_file())
+            .max_by_key(|p| fs::metadata(p).and_then(|m| m.modified()).ok())
+    }
+    let mut cands: Vec<PathBuf> = Vec::new();
+    #[cfg(windows)]
+    {
+        let Some(lad) = std::env::var_os("LOCALAPPDATA").map(PathBuf::from) else { return None };
+        match id {
+            "claude" => {
+                for inst in subdirs(&lad.join("Claude-Data")) {
+                    if !inst.file_name().map(|n| n.to_string_lossy().starts_with("claude_")).unwrap_or(false) { continue; }
+                    for ver in subdirs(&inst.join("claude-code")) {
+                        for h in subdirs(&ver) { cands.push(h.join("claude.exe")); }
+                    }
+                }
+            }
+            "codex" => {
+                for h in subdirs(&lad.join("OpenAI").join("Codex").join("bin")) { cands.push(h.join("codex.exe")); }
+            }
+            _ => {}
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
+        match id {
+            "claude" => {
+                for inst in subdirs(&home.join("Library/Application Support/Claude-Data")) {
+                    for ver in subdirs(&inst.join("claude-code")) {
+                        for h in subdirs(&ver) { cands.push(h.join("claude")); }
+                    }
+                }
+            }
+            "codex" => {
+                cands.push(PathBuf::from("/Applications/Codex.app/Contents/Resources/codex"));
+                cands.push(home.join("Applications/Codex.app/Contents/Resources/codex"));
+            }
+            _ => {}
+        }
+    }
+    let _ = id;
+    newest(cands)
+}
+
 fn find_official_cli_binary_raw(spec: &OfficialCliSpec) -> Option<PathBuf> {
     if let Some(hit) = find_in_path(spec.bins) {
         return Some(hit);
@@ -3239,7 +3312,72 @@ fn find_official_cli_binary_raw(spec: &OfficialCliSpec) -> Option<PathBuf> {
             push_env_path(&mut cands, "HOME", &format!(".npm-global/bin/{}", b));
         }
     }
-    first_existing_path(&cands)
+    first_existing_path(&cands).or_else(|| find_bundled_cli(spec.id))
+}
+
+/// v10.9.0: is the CLI signed in? Only the exit code is read (never its output, which may carry the account's email).
+async fn cli_signed_in(id: &str, bin: &Path) -> Option<bool> {
+    let args: Vec<String> = match id {
+        "claude" => vec!["auth".into(), "status".into()],
+        "codex" => vec!["login".into(), "status".into()],
+        _ => return None,
+    };
+    let mut cmd = build_tokio_process_command(bin, &args);
+    cmd.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
+    match tokio::time::timeout(Duration::from_millis(4000), cmd.status()).await {
+        Ok(Ok(st)) => Some(st.success()),
+        _ => None,
+    }
+}
+
+/// v10.9.0: «Iniciar sesión» opens a terminal with the CLI's own sign-in; the page checks again when the window gets focus back.
+#[tauri::command]
+async fn open_cli_login(id: String) -> Result<Value, String> {
+    let spec = OFFICIAL_CLI_SPECS.iter().find(|s| s.id == id).ok_or_else(|| "Unknown CLI".to_string())?;
+    let bin = find_official_cli_binary(spec).ok_or_else(|| format!("{} is not on this computer", spec.name))?;
+    let verb: &[&str] = match spec.id {
+        "claude" => &["auth", "login"],
+        "codex" => &["login"],
+        _ => &[],
+    };
+    #[cfg(windows)]
+    {
+        let mut c = std::process::Command::new("cmd");
+        c.arg("/C").arg("start").arg("NEO").arg("cmd").arg("/K").arg(&bin);
+        for v in verb { c.arg(v); }
+        c.spawn().map_err(|e| e.to_string())?;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let line = format!("'{}' {}", bin.to_string_lossy().replace('\'', "'\\''"), verb.join(" "));
+        let script = format!("tell application \"Terminal\" to do script \"{}\"", line.replace('"', "\\\""));
+        std::process::Command::new("osascript").arg("-e").arg(script).arg("-e").arg("tell application \"Terminal\" to activate")
+            .spawn().map_err(|e| e.to_string())?;
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let mut c = std::process::Command::new("x-terminal-emulator");
+        c.arg("-e").arg(&bin);
+        for v in verb { c.arg(v); }
+        c.spawn().map_err(|e| e.to_string())?;
+    }
+    Ok(json!({ "ok": true }))
+}
+
+#[tauri::command]
+async fn bridge_start(folder: String, lang: Option<String>) -> Result<Value, String> {
+    let es = !lang.unwrap_or_default().to_lowercase().starts_with("en");
+    bridge::start(PathBuf::from(folder), es).await
+}
+
+#[tauri::command]
+fn bridge_stop() -> Value {
+    json!({ "ok": true, "was_on": bridge::stop() })
+}
+
+#[tauri::command]
+fn bridge_status() -> Value {
+    bridge::status()
 }
 
 async fn probe_official_cli_spec(spec: &OfficialCliSpec) -> OfficialCliBridge {
@@ -3252,10 +3390,15 @@ async fn probe_official_cli_spec(spec: &OfficialCliSpec) -> OfficialCliBridge {
             path: None,
             channel: Some(spec.channel.to_string()),
             error: None,
+            source: None,
+            signed_in: None,
         };
     };
 
     let display_path = clean_display_path(&bin_path);
+    let from_app = find_in_path(spec.bins).as_ref() != Some(&bin_path)
+        && find_bundled_cli(spec.id).as_ref() == Some(&bin_path);
+    let signed_in = cli_signed_in(spec.id, &bin_path).await;
     let mut cmd = build_tokio_process_command(&bin_path, &["--version".to_string()]);
     let version = match tokio::time::timeout(Duration::from_millis(1500), cmd.output()).await {
         Ok(Ok(out)) if out.status.success() => {
@@ -3279,6 +3422,8 @@ async fn probe_official_cli_spec(spec: &OfficialCliSpec) -> OfficialCliBridge {
         path: Some(display_path),
         channel: Some(spec.channel.to_string()),
         error: None,
+        source: Some(if from_app { "desktop_app".to_string() } else { "path".to_string() }),
+        signed_in,
     }
 }
 
@@ -4200,6 +4345,11 @@ fn show_main_window(app: &AppHandle) {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    // v10.9.0 · Vía 2: `NEO neo-bridge next|reply|ping` is run by the person's open app in the bridged folder; it never opens a window
+    let argv: Vec<String> = std::env::args().collect();
+    if argv.get(1).map(|s| s.as_str()) == Some("neo-bridge") {
+        std::process::exit(bridge::run_cli(&argv));
+    }
     tauri::Builder::default()
         .manage(DesktopState {
             workspace_dir: Mutex::new(None),
@@ -4389,6 +4539,10 @@ pub fn run() {
             scan_workspace_files,
             workspace_file_op,
             detect_official_cli_bridges,
+            open_cli_login,
+            bridge_start,
+            bridge_stop,
+            bridge_status,
             run_official_cli_bridge,
             list_custom_mcps,
             save_custom_mcp,
@@ -4724,6 +4878,8 @@ mod tests {
             path: Some(r"C:\Users\demo\AppData\Roaming\npm\claude.cmd".to_string()),
             channel: Some("cli".to_string()),
             error: None,
+            source: Some("path".to_string()),
+            signed_in: None,
         };
         let b_json = serde_json::to_value(&bridge).unwrap();
         assert_eq!(b_json.get("id").and_then(|v| v.as_str()), Some("claude"));

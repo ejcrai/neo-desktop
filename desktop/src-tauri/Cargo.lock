@@ -2394,7 +2394,7 @@ dependencies = [
 
 [[package]]
 name = "neo-desktop"
-version = "10.8.0"
+version = "10.9.0"
 dependencies = [
  "keyring",
  "reqwest 0.12.28",

@@ -90,6 +90,10 @@ label.f{display:block;font-size:11.5px;color:var(--mut);margin:12px 0 5px;font-w
 .nav .btn{padding:6px 9px}
 .stats{margin-left:auto;display:flex;gap:14px;font-size:12px;color:var(--mut);font-variant-numeric:tabular-nums}
 .stats b{color:var(--tx);font-size:14px}
+.blankc{display:none;border:2px dashed var(--line);border-radius:16px;padding:18px;margin:0 0 12px;text-align:center}
+.blankc b{display:block;font-size:16px;margin-bottom:4px}.blankc p{margin:0;opacity:.75}
+.blankc button{background:none;border:0;color:inherit;text-decoration:underline;cursor:pointer;font:inherit;font-size:13px;opacity:.8;margin-top:8px}
+html.blank .blankc{display:block}
 .cal{background:var(--panel);border:1px solid var(--line);border-radius:16px;box-shadow:var(--sh);overflow:hidden}
 .dow{display:grid;grid-template-columns:repeat(7,minmax(0,1fr));border-bottom:1px solid var(--line);background:var(--panel2)}
 .dow div{padding:8px 10px;font-size:11px;font-weight:700;letter-spacing:.08em;text-transform:uppercase;color:var(--mut)}
@@ -383,6 +387,7 @@ html:not([data-device=mobile]) .mob{display:none!important}
    <div class="seg box" id="stFilter" role="group" style="min-width:260px"></div>
    <div class="stats" id="stats"></div>
   </div>
+  <div class="blankc" id="blankc"><b data-t="bkT"></b><p data-t="bkS"></p><button id="bkEx" type="button" data-t="bkEx"></button></div>
   <div class="cal" id="cal" aria-label="Calendario"></div>
   <div class="legend" id="legend"></div>
   <div id="mview" class="mob">
@@ -466,7 +471,7 @@ html:not([data-device=mobile]) .mob{display:none!important}
 const $=s=>document.querySelector(s),$$=s=>[...document.querySelectorAll(s)];
 let lang='es';
 const T={
-es:{kicker:'App by NEO · BUZZ',name:'BUZZ Mes de contenido',short:'BUZZ · Mes de contenido',tCal:'Calendario',tFeed:'Feed',tCreate:'Crear',tNeo:'Con IA',exportT:'Exportar y marca',pngM:'Guardar o compartir PNG',moveT:'Mover «{t}»',moveSub:'Elige el nuevo día. La hora se mantiene.',weekOf:'Semana del {d}',prevWeek:'Semana anterior',nextWeek:'Semana siguiente',noPostsDay:'Sin publicaciones',addHere:'Añadir',feedHint:'Así se verá tu perfil. Mantén pulsada una publicación para moverla de día.',photo:'Foto',promise:'Tu mes de redes planeado, diseñado y con textos, en un gesto.',prefs:'Mi marca',plan:'Planear mes',month:'Mes',freq:'Frecuencia por semana',nets:'Redes',pillars:'Pilares de contenido',newPillar:'Nuevo pilar…',add:'Añadir',times:'Mejor horario',
+es:{bkT:'Tu mes está vacío',bkS:'Escribe arriba tus ideas o un tema y NEO las reparte en el calendario.',bkEx:'Cargar ejemplo',kicker:'App by NEO · BUZZ',name:'BUZZ Mes de contenido',short:'BUZZ · Mes de contenido',tCal:'Calendario',tFeed:'Feed',tCreate:'Crear',tNeo:'Con IA',exportT:'Exportar y marca',pngM:'Guardar o compartir PNG',moveT:'Mover «{t}»',moveSub:'Elige el nuevo día. La hora se mantiene.',weekOf:'Semana del {d}',prevWeek:'Semana anterior',nextWeek:'Semana siguiente',noPostsDay:'Sin publicaciones',addHere:'Añadir',feedHint:'Así se verá tu perfil. Mantén pulsada una publicación para moverla de día.',photo:'Foto',promise:'Tu mes de redes planeado, diseñado y con textos, en un gesto.',prefs:'Mi marca',plan:'Planear mes',month:'Mes',freq:'Frecuencia por semana',nets:'Redes',pillars:'Pilares de contenido',newPillar:'Nuevo pilar…',add:'Añadir',times:'Mejor horario',
 withAI:'Con IA',nFill:'Llenar el mes',nImg:'Crear visuales',nImg1:'Crear visual para esta publicación',nCar:'Escribir carrusel',nCarT:'Con IA',wFill:'Planeando el mes…',wCar:'Escribiendo 2 variantes…',wCopy:'Escribiendo 3 textos…',wImg:'Creando {n} visuales…',
 ideasPh:'Pega o dicta tus ideas, una por línea…',ideasHint:'Se reparten en los próximos huecos libres del mes. Suelta una foto sobre un día para crear una publicación con ella.',spread:'Repartir en el mes',today:'Hoy',
 all:'Todos',idea:'Idea',design:'Diseñado',ok:'Aprobado',posts:'publicaciones',approved:'aprobadas',perWeek:'/sem',trayT:'Visuales creados · elige los que quieras',close:'Cerrar',
@@ -520,7 +525,7 @@ Publicaciones:
 
 Estilo: fotografía real y apetecible, luz natural, coherente con los colores de marca, espacio libre arriba para el título. Nombra cada archivo con el número de su publicación (p1, p2…).`
 },
-en:{kicker:'App by NEO · BUZZ',name:'BUZZ Content Month',short:'BUZZ · Content Month',tCal:'Calendar',tFeed:'Feed',tCreate:'Create',tNeo:'With AI',exportT:'Export and brand',pngM:'Save or share PNGs',moveT:'Move "{t}"',moveSub:'Pick the new day. The time stays the same.',weekOf:'Week of {d}',prevWeek:'Previous week',nextWeek:'Next week',noPostsDay:'No posts',addHere:'Add',feedHint:'This is how your profile will look. Long-press a post to move it to another day.',photo:'Photo',promise:'Your social month planned, designed and written, in one gesture.',prefs:'My brand',plan:'Plan month',month:'Month',freq:'Posts per week',nets:'Networks',pillars:'Content pillars',newPillar:'New pillar…',add:'Add',times:'Best time',
+en:{bkT:'Your month is empty',bkS:'Write your ideas or a topic above and NEO spreads them across the calendar.',bkEx:'Load example',kicker:'App by NEO · BUZZ',name:'BUZZ Content Month',short:'BUZZ · Content Month',tCal:'Calendar',tFeed:'Feed',tCreate:'Create',tNeo:'With AI',exportT:'Export and brand',pngM:'Save or share PNGs',moveT:'Move "{t}"',moveSub:'Pick the new day. The time stays the same.',weekOf:'Week of {d}',prevWeek:'Previous week',nextWeek:'Next week',noPostsDay:'No posts',addHere:'Add',feedHint:'This is how your profile will look. Long-press a post to move it to another day.',photo:'Photo',promise:'Your social month planned, designed and written, in one gesture.',prefs:'My brand',plan:'Plan month',month:'Month',freq:'Posts per week',nets:'Networks',pillars:'Content pillars',newPillar:'New pillar…',add:'Add',times:'Best time',
 withAI:'With AI',nFill:'Fill the month',nImg:'Create visuals',nImg1:'Create a visual for this post',nCar:'Write carousel',nCarT:'With AI',wFill:'Planning the month…',wCar:'Writing 2 variants…',wCopy:'Writing 3 captions…',wImg:'Creating {n} visuals…',
 ideasPh:'Paste or dictate your ideas, one per line…',ideasHint:'They fill the next free slots of the month. Drop a photo on a day to create a post with it.',spread:'Spread over month',today:'Today',
 all:'All',idea:'Idea',design:'Designed',ok:'Approved',posts:'posts',approved:'approved',perWeek:'/wk',trayT:'Created visuals · choose the ones you like',close:'Close',
@@ -656,9 +661,11 @@ function example(){P=defPrefs();S={month:'2026-12',freq:3,nets:['ig','fb','tt'],
  rows.forEach(r=>S.posts.push(mkPost('2026-12-'+String(r[0]).padStart(2,'0'),NETS[r[1]].best,r[1],'p'+r[2],r[3],r[4],r[5])))}
 function save(){try{localStorage.setItem('buzzposts_v1',JSON.stringify(S))}catch(e){}}
 function savePrefs(){try{localStorage.setItem('buzzposts_prefs_v1',JSON.stringify(P))}catch(e){}}
+function blankStart(){example();const d=new Date();S.month=d.getFullYear()+'-'+String(d.getMonth()+1).padStart(2,'0');S.posts=[];
+ P.biz='';P.handle='';P.tags=''}                         // v10.9.0: the app opens empty; the example is one click away
 function load(){let ok=false;try{const p=JSON.parse(localStorage.getItem('buzzposts_prefs_v1')||'null');const s=JSON.parse(localStorage.getItem('buzzposts_v1')||'null');
  if(s&&Array.isArray(s.posts)&&Array.isArray(s.pillars)){example();S=Object.assign(S,s);ok=true}if(p&&p.biz){if(!ok)example();P=Object.assign(defPrefs(),p);ok=true}}catch(e){}
- if(!ok)example()}
+ if(!ok)blankStart()}
 const pillar=id=>S&&S.pillars.find(p=>p.id===id);
 const post=id=>S.posts.find(p=>p.id===id);
 
@@ -738,7 +745,7 @@ function renderCal(){$('#mTitle').textContent=monthName();if(device==='mobile'){
  $('#legend').innerHTML=STATUS.map(s=>`<span><i class="sdot ${s}"></i>${esc(t(s))}</span>`).join('');
  drawThumbs()}
 function drawThumbs(){$$('canvas[data-th]').forEach(cv=>{const p=post(cv.dataset.th);if(p)drawSlide(cv,p,0)})}
-function renderAll(){renderSide();renderCal();if(openId)renderDrawer();save()}
+function renderAll(){document.documentElement.classList.toggle('blank',!S.posts.length);renderSide();renderCal();if(openId)renderDrawer();save()}
 
 // ---------- drawer ----------
 function openPost(id){openId=id;curSlide=0;$('#imgs1').innerHTML='';$('#img1Out').innerHTML='';$('#carVar').innerHTML='';$('#carOut').innerHTML='';$('#copyVar').innerHTML='';$('#copyOut').innerHTML='';const p=post(id);if(!p)return;$('#carTopic').value=p.title;
@@ -887,7 +894,7 @@ function toast(m){const e=$('#toast');e.textContent=m;e.classList.add('on');clea
 const inHost=window.parent!==window;let hostReady=false;const pending={};
 function setAccent(k,v){if(/^#[0-9a-fA-F]{6}$/.test(v||''))document.documentElement.style.setProperty(k,v)}
 window.addEventListener('message',e=>{const d=e.data;if(!d||typeof d!=='object')return;
- if(d.neo==='app_hello'){hostReady=d.connected!==false;if(d.device==='mobile'||d.device==='desktop'){devLocked=true;applyDevice(d.device)}setAccent('--acc',d.accent);setAccent('--acc2',d.accent2);const nl=d.lang==='en'?'en':'es';if(nl!==lang){lang=nl;renderStatic();renderAll()}}
+ if(d.neo==='app_hello'){if(d.prefill&&!window.__neoPre){window.__neoPre=1;var nt=String(d.prefill).slice(0,300),ne=document.getElementById('ideas');if(ne){ne.value=nt.slice(0,ne.maxLength>0?ne.maxLength:300);ne.dispatchEvent(new Event('input',{bubbles:true}))}else{var nb=document.createElement('div');nb.id='neoIntent';nb.setAttribute('role','status');nb.style.cssText='margin:8px 12px;padding:8px 12px;border-radius:10px;background:color-mix(in srgb,var(--acc,#E0732A) 14%,transparent);font:13px/1.35 system-ui,sans-serif';nb.textContent=nt;document.body.insertBefore(nb,document.body.firstChild)}}hostReady=d.connected!==false;if(d.device==='mobile'||d.device==='desktop'){devLocked=true;applyDevice(d.device)}setAccent('--acc',d.accent);setAccent('--acc2',d.accent2);const nl=d.lang==='en'?'en':'es';if(nl!==lang){lang=nl;renderStatic();renderAll()}}
  else if(d.neo==='app_result'&&d.id&&pending[d.id]){const p=pending[d.id];
   if(!d.ok){p.finish();delete pending[d.id];p.out.innerHTML=`<span class="err">${esc(d.error||'Error')}</span>`;return}
   const txt=String(d.text||'');if(txt)p.out.innerHTML=md(txt);try{p.onOk&&p.onOk(txt)}catch(x){}
@@ -1052,6 +1059,7 @@ $('#bPngM').onclick=()=>$('#bPng').click();
 $('#camIn').addEventListener('change',e=>{const f=e.target.files&&e.target.files[0];if(!f)return;readImg(f,u=>{ensureSel();closeSheet();const p=addPostOn(mSel);p.img=u;p.status='design';renderAll();toast(t('imgSet'));ev('added photo post',{date:p.date})});e.target.value=''});
 
 // ---------- boot ----------
+$('#bkEx').onclick=()=>{example();S.pillars.forEach((p,i)=>{if(p.c==null)p.c=i;if(p.on==null)p.on=true});savePrefs();renderStatic();renderAll()};
 load();S.pillars.forEach((p,i)=>{if(p.c==null)p.c=i;if(p.on==null)p.on=true});renderStatic();applyDevice(pickDevice());renderAll();
 </script>
 </body>

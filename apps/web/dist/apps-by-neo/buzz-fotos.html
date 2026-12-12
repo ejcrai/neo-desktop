@@ -61,6 +61,8 @@ header.top{display:flex;align-items:center;gap:14px;padding:10px 20px;background
 .tag{position:absolute;top:10px;padding:3px 9px;border-radius:7px;font-size:11px;font-weight:700;background:rgba(20,20,30,.72);color:#fff;pointer-events:none}
 .drop{position:absolute;inset:12px;border:2px dashed var(--acc);border-radius:18px;background:color-mix(in srgb,var(--acc) 9%,rgba(255,255,255,.7));display:none;place-items:center;font-weight:700;font-size:16px;color:var(--acc);z-index:6}
 .work.over .drop{display:grid}
+.empty{position:absolute;inset:12px;display:grid;place-content:center;justify-items:center;gap:12px;text-align:center;z-index:5;border:2px dashed color-mix(in srgb,var(--acc) 40%,transparent);border-radius:18px;padding:20px}
+.empty[hidden]{display:none}.empty p{margin:0;font-weight:700;font-size:16px}.empty .lnk{background:none;border:0;color:var(--acc);text-decoration:underline;cursor:pointer;font:inherit;font-size:13px;opacity:.85}
 .scn{margin:0 20px 10px;display:none}
 .scn.on{display:flex}
 .strip{display:flex;gap:10px;padding:12px 20px 16px;overflow-x:auto;border-top:1px solid var(--line);background:rgba(255,255,255,.86);backdrop-filter:blur(6px)}
@@ -276,6 +278,7 @@ dialog::backdrop{background:rgba(20,20,35,.38)}
     </div>
    </div>
    <div class="drop" data-t="dropHere"></div>
+   <div class="empty" id="empty"><p data-t="emptyT"></p><button class="btn pri" id="eUp" type="button" data-t="emptyUp"></button><button class="lnk" id="eSample" type="button" data-t="emptySample"></button></div>
   </div>
   <div class="fabs"><button class="btn" id="fCam" type="button"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"><path d="M4 8h3l2-3h6l2 3h3v11H4z"/><circle cx="12" cy="13" r="3.5"/></svg><span data-t="photo"></span></button><button class="btn pri" id="fShare" type="button"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 15V3M7 8l5-5 5 5M5 12v7a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-7"/></svg><span data-t="share"></span></button></div>
   <div class="scn" id="scn"></div>
@@ -341,7 +344,7 @@ const esc=s=>String(s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;'
 let lang='es';
 const T={
 es:{name:'BUZZ Fotos de producto',promise:'Fotos de producto listas para vender en cada tienda, en un gesto.',upload:'Subir foto',brand:'Mi marca',all:'Descargar todos',
-bgs:'Fondos',seasons:'Temporadas',fill:'Ocupa',compare:'Antes / Después',center:'Centrar',before:'Antes',after:'Después',dropHere:'Suelta tu foto aquí',
+bgs:'Fondos',seasons:'Temporadas',fill:'Ocupa',compare:'Antes / Después',center:'Centrar',before:'Antes',after:'Después',dropHere:'Suelta tu foto aquí',emptyT:'Sube la foto de tu producto',emptyUp:'Subir foto',emptySample:'Cargar ejemplo',
 cut:'Recorte',rmLocal:'Quitar fondo en tu equipo',tol:'Tolerancia',tolHint:'Funciona mejor con fotos sobre fondo liso. Sube la tolerancia si quedan restos de fondo; bájala si se come el producto.',
 nonUni:'El fondo de esta foto no es liso: el recorte local puede fallar. Prueba «Quitar fondo».',nCut:'Quitar fondo',
 shadow:'Sombra',sh_none:'Ninguna',sh_soft:'Suave',sh_contact:'Contacto',sh_reflect:'Reflejo',product:'Producto',scale:'Tamaño',pad:'Margen',
@@ -361,7 +364,7 @@ askCut:'Eres el estudio de fotografía de producto de BUZZ. Te envío la foto or
 askScene:'Eres el director de arte de fotografía de producto de BUZZ. Te envío el producto ya recortado (adjunto: producto-recorte.png, PNG con transparencia).\n\nCrea 4 variantes fotorrealistas de escena para vender este producto, cada una como un archivo de imagen separado, en proporción {fmt} ({w}×{h} px o la mayor resolución posible en esa proporción).\n- Mantén el producto idéntico: forma, color, logotipos impresos y proporciones.\n- Producto protagonista, bien iluminado, ocupando aprox. {fill}% del lado mayor, con una sombra coherente con «{shadow}».\n- Inspírate en el fondo elegido («{bg}») y en el color de marca {brand}; varía ambiente, superficie y encuadre entre las 4.\n- Sin texto, sin marcas de agua, sin otras marcas ni personas reconocibles.\n\nLevers y preferencias:\n{ctx}',
 askRev:'Revisa estas fotos de producto contra las reglas de imagen de cada destino: Amazon (imagen principal), Mercado Libre, Shopify, Instagram feed y Story. Para cada uno di si cumple con la configuración actual y qué cambiar. Usa las reglas públicas que conozcas y marca como «warn» las que no puedas confirmar.\n\nResponde con un resumen breve y después un bloque ```json estricto con esta forma:\n{"checklist":[{"market":"Amazon","rule":"…","status":"ok|warn|fail","fix":"…"}]}\n\nConfiguración actual:\n{ctx}'},
 en:{name:'BUZZ Product Photos',promise:'Product photos ready to sell in every store, in one gesture.',upload:'Upload photo',brand:'My brand',all:'Download all',
-bgs:'Backgrounds',seasons:'Seasons',fill:'Fills',compare:'Before / After',center:'Center',before:'Before',after:'After',dropHere:'Drop your photo here',
+bgs:'Backgrounds',seasons:'Seasons',fill:'Fills',compare:'Before / After',center:'Center',before:'Before',after:'After',dropHere:'Drop your photo here',emptyT:'Upload your product photo',emptyUp:'Upload photo',emptySample:'Load example',
 cut:'Cutout',rmLocal:'Remove background on your device',tol:'Tolerance',tolHint:'Works best with photos on a plain background. Raise the tolerance if background bits remain; lower it if it eats the product.',
 nonUni:'This photo\'s background is not plain: the local cutout may fail. Try «Remove background».',nCut:'Remove background',
 shadow:'Shadow',sh_none:'None',sh_soft:'Soft',sh_contact:'Contact',sh_reflect:'Reflection',product:'Product',scale:'Size',pad:'Padding',
@@ -647,7 +650,7 @@ function fitFrame(){const p=PR[S.preset],dev=document.documentElement.dataset.de
  const k=Math.min(aw/p.w,ah/p.h);fw=Math.round(p.w*k);fh=Math.round(p.h*k);frame.style.width=fw+'px';frame.style.height=fh+'px';
  const dpr=Math.min(2,window.devicePixelRatio||1);cv.width=ov.width=Math.round(fw*dpr);cv.height=ov.height=Math.round(fh*dpr);render()}
 function render(){cancelAnimationFrame(raf);raf=requestAnimationFrame(draw)}
-function draw(){const p=PR[S.preset];compose(cv.getContext('2d'),cv.width,cv.height,opts(p));
+function draw(){const p=PR[S.preset];compose(cv.getContext('2d'),cv.width,cv.height,opts(p));$('#empty').hidden=!!S.src;
  if(S.cmp||S.peek){const g=ov.getContext('2d');g.fillStyle='#ececf1';g.fillRect(0,0,ov.width,ov.height);if(S.src)containDraw(g,S.src,ov.width,ov.height)}
  updateChrome()}
 function updateChrome(){const p=PR[S.preset],f=fillPct(p);
@@ -760,7 +763,7 @@ $('#pSave').onclick=()=>{prefs.name=$('#pName').value.trim().slice(0,40);prefs.b
 const inHost=window.parent!==window;let hostReady=false;const pending={},fileH={};
 function setAccent(k,v){if(/^#[0-9a-fA-F]{6}$/.test(v||''))document.documentElement.style.setProperty(k,v)}
 window.addEventListener('message',e=>{const d=e.data;if(!d||typeof d!=='object')return;
- if(d.neo==='app_hello'){hostReady=d.connected!==false;if((d.device==='mobile'||d.device==='desktop')&&d.device!==device)setDevice(d.device);setAccent('--acc',d.accent);setAccent('--acc2',d.accent2);const nl=d.lang==='en'?'en':'es';if(nl!==lang){lang=nl;applyLang();render()}}
+ if(d.neo==='app_hello'){if(d.prefill&&!window.__neoPre){window.__neoPre=1;var nt=String(d.prefill).slice(0,300),ne=null;if(ne){ne.value=nt.slice(0,ne.maxLength>0?ne.maxLength:300);ne.dispatchEvent(new Event('input',{bubbles:true}))}else{var nb=document.createElement('div');nb.id='neoIntent';nb.setAttribute('role','status');nb.style.cssText='margin:8px 12px;padding:8px 12px;border-radius:10px;background:color-mix(in srgb,var(--acc,#E0732A) 14%,transparent);font:13px/1.35 system-ui,sans-serif';nb.textContent=nt;document.body.insertBefore(nb,document.body.firstChild)}}hostReady=d.connected!==false;if((d.device==='mobile'||d.device==='desktop')&&d.device!==device)setDevice(d.device);setAccent('--acc',d.accent);setAccent('--acc2',d.accent2);const nl=d.lang==='en'?'en':'es';if(nl!==lang){lang=nl;applyLang();render()}}
  else if(d.neo==='app_result'&&d.id&&pending[d.id]){const p=pending[d.id];delete pending[d.id];p(d)}
  else if(d.neo==='app_files'&&d.id&&fileH[d.id]){const h=fileH[d.id];if(d.done)delete fileH[d.id];h(d)}});
 function ev(what,data){if(inHost)try{window.parent.postMessage({neo:'app_action',action:'event',args:{what,data:data||{}}},'*')}catch(e){}}
@@ -877,7 +880,9 @@ $('#mAll').onclick=()=>$('#bAll').click();$('#mCam').onclick=()=>$('#cam').click
 $('#nRev').onclick=reviewClick;
 // ---------- boot ----------
 loadPrefs();document.documentElement.dataset.device=pickDevice();
-S.src=sampleCanvas();recut();
+// v10.9.0: the app opens empty (the client's own photo first); the example is one discreet click away
+$('#eUp').onclick=()=>$('#file').click();
+$('#eSample').onclick=()=>{S.src=sampleCanvas();S.cutFrom='local';S.neoCut=null;S.scene=null;recut();renderTiles();render()};
 applyLang();setDevice(document.documentElement.dataset.device);
 </script>
 </body>

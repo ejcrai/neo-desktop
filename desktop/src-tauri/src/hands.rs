@@ -1156,6 +1156,18 @@ pub async fn hands_model(app: AppHandle, state: State<'_, DesktopState>, req: Ha
         let text = cli_as_model_run(bridge, &req.system, &req.prompt, cwd, run_id).await?;
         return Ok(json!({ "ok": true, "text": text, "provider": format!("cli:{}", bridge), "model": bridge }));
     }
+    // v10.9.0 · Vía 2: the turn goes to the person's open app through the local bridge (only when they turned it on)
+    if pid == "bridge" {
+        let cancel = run_id.as_ref().map(|id| {
+            let n = Arc::new(tokio::sync::Notify::new());
+            if let Ok(mut m) = running().lock() { m.insert(id.clone(), n.clone()); }
+            n
+        });
+        let out = crate::bridge::ask_model(&req.system, &req.prompt, cancel).await;
+        if let Some(id) = run_id.as_ref() { if let Ok(mut m) = running().lock() { m.remove(id); } }
+        let text = out?;
+        return Ok(json!({ "ok": true, "text": text, "provider": "bridge", "model": "open_app" }));
+    }
     let step = crate::LocalStepRequest {
         provider: req.provider.clone(),
         model: req.model.clone(),

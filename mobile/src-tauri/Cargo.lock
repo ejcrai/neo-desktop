@@ -2190,7 +2190,7 @@ dependencies = [
 
 [[package]]
 name = "neo-mobile"
-version = "10.9.2"
+version = "10.9.3"
 dependencies = [
  "serde",
  "serde_json",

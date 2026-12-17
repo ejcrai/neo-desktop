@@ -1965,6 +1965,8 @@ async fn probe_local_compute(app: AppHandle, state: State<'_, DesktopState>) -> 
         "permission_granted": perm.granted,
         "full_access": perm.full_access,
         "permission": perm,
+        "cli_model": true,                                       // F29: this app passes the level's model to a CLI
+        "antigravity": { "installed": hands::antigravity_installed() },
         "ollama": {
             "connected": ollama_ok,
             "url": "http://127.0.0.1:11434",
@@ -2039,66 +2041,52 @@ fn emit_deep_link_to_window(app: &AppHandle, raw_url: &str) {
     }
 }
 
+// F28 (ola 0, 14-dic-2026): what comes back from the sign-in carries a one-time `code` (redeemed by the web with its verifier at
+// POST /v1/auth/handoff/redeem), never the access or refresh token; the deep-link address built here carries only the code, the state,
+// the NEO, `next` and an error. A session that arrived in a loopback POST body (`session_obj`) stays in the IPC payload, out of any address.
 fn build_oauth_result_payload(
     scheme: &str,
     state_token: &str,
-    tok: Option<String>,
+    code: Option<String>,
     vertical: Option<String>,
     next_p: Option<String>,
     err: Option<String>,
-    refresh_tok: Option<String>,
-    expires_at: Option<String>,
-    expires_in: Option<String>,
     session_obj: Option<Value>,
 ) -> (Value, String) {
     let deep_link_url = build_deep_link_callback_url(
         scheme,
         &[
-            ("token", tok.as_deref()),
+            ("code", code.as_deref()),
             ("vertical", vertical.as_deref()),
             ("next", next_p.as_deref()),
             ("state", Some(state_token)),
             ("error", err.as_deref()),
-            ("refresh_token", refresh_tok.as_deref()),
-            ("expires_at", expires_at.as_deref()),
-            ("expires_in", expires_in.as_deref()),
         ],
     );
-    let ok = err.is_none() && tok.is_some();
-    let session_val = session_obj.or_else(|| {
-        tok.as_ref().map(|t| {
-            let mut obj = serde_json::Map::new();
-            obj.insert("access_token".to_string(), json!(t));
-            if let Some(ref v) = vertical {
-                obj.insert("neo".to_string(), json!(v));
-            }
-            if let Some(ref rt) = refresh_tok {
-                obj.insert("refresh_token".to_string(), json!(rt));
-            }
-            if let Some(ref ea) = expires_at {
-                obj.insert("expires_at".to_string(), json!(ea));
-            }
-            if let Some(ref ei) = expires_in {
-                obj.insert("expires_in".to_string(), json!(ei));
-            }
-            Value::Object(obj)
-        })
-    });
+    let ok = err.is_none() && (code.is_some() || session_obj.is_some());
     let payload = json!({
         "ok": ok,
-        "token": tok,
-        "access_token": tok,
+        "code": code,
         "vertical": vertical,
         "next": next_p,
         "state": state_token,
         "url": deep_link_url,
         "error": err,
-        "refresh_token": refresh_tok,
-        "expires_at": expires_at,
-        "expires_in": expires_in,
-        "session": session_val,
+        "session": session_obj,
     });
     (payload, deep_link_url)
+}
+
+/// F28: the web may bring its own state, the challenge of a verifier only it keeps (base64url(sha256), 43 characters).
+fn valid_oauth_state(s: &str) -> bool {
+    let n = s.len();
+    (8..=128).contains(&n) && s.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_')
+}
+
+/// F28: a one-time code as the server mints it (secrets.token_urlsafe(32)): 32 to 64 base64url characters.
+fn valid_handoff_code(s: &str) -> bool {
+    let n = s.len();
+    (32..=64).contains(&n) && s.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_')
 }
 
 fn read_http_request_bytes(stream: &mut std::net::TcpStream) -> Vec<u8> {
@@ -2171,9 +2159,14 @@ fn prepare_browser_oauth(
     app: AppHandle,
     state_mgr: State<'_, DesktopState>,
     scheme: Option<String>,
+    state: Option<String>,
 ) -> Result<Value, String> {
     let scheme_norm = normalize_oauth_scheme(scheme);
-    let state_token = generate_oauth_state();
+    // F28: the web's challenge when it brings one (it keeps the verifier); otherwise a state of our own, as before
+    let state_token = state
+        .map(|s| s.trim().to_string())
+        .filter(|s| valid_oauth_state(s))
+        .unwrap_or_else(generate_oauth_state);
     let listener = TcpListener::bind("127.0.0.1:0")
         .map_err(|e| format!("Failed to bind OAuth loopback listener: {}", e))?;
     let port = listener.local_addr().map_err(|e| e.to_string())?.port();
@@ -2264,28 +2257,19 @@ fn prepare_browser_oauth(
                                 continue;
                             }
                         }
-                        let tok = q
-                            .get("access_token")
-                            .or_else(|| q.get("token"))
-                            .cloned()
-                            .filter(|s| !s.is_empty());
+                        // F28: only a one-time code is read; a token in this address (an older sign-in page) is ignored
+                        let code = q.get("code").cloned().filter(|s| valid_handoff_code(s));
                         let vert = q.get("vertical").cloned().filter(|s| !s.is_empty());
                         let next_p = q.get("next").cloned().filter(|s| !s.is_empty());
                         let err = q.get("error").cloned().filter(|s| !s.is_empty());
-                        let refresh_tok = q.get("refresh_token").cloned().filter(|s| !s.is_empty());
-                        let expires_at = q.get("expires_at").cloned().filter(|s| !s.is_empty());
-                        let expires_in = q.get("expires_in").cloned().filter(|s| !s.is_empty());
 
                         let (payload, deep_link_url) = build_oauth_result_payload(
                             &scheme_bg,
                             &expected_state,
-                            tok,
+                            code,
                             vert,
                             next_p,
                             err.clone(),
-                            refresh_tok,
-                            expires_at,
-                            expires_in,
                             None,
                         );
                         let html = if err.is_some() {
@@ -2317,12 +2301,11 @@ fn prepare_browser_oauth(
                                 continue;
                             }
                         }
-                        let tok = body_val
-                            .get("access_token")
-                            .or_else(|| body_val.get("token"))
+                        let code = body_val
+                            .get("code")
                             .and_then(|v| v.as_str())
                             .map(str::trim)
-                            .filter(|s| !s.is_empty())
+                            .filter(|s| valid_handoff_code(s))
                             .map(str::to_string);
                         let vert = body_val
                             .get("vertical")
@@ -2346,13 +2329,10 @@ fn prepare_browser_oauth(
                         let (payload, deep_link_url) = build_oauth_result_payload(
                             &scheme_bg,
                             &expected_state,
-                            tok,
+                            code,
                             vert,
                             next_p,
                             err,
-                            None,
-                            None,
-                            None,
                             session_obj,
                         );
                         write_http_response(&mut stream, "200 OK", "application/json", "{\"ok\":true}", cors_hdrs);
@@ -2442,13 +2422,9 @@ fn resolve_pending_oauth_from_deep_link(app: &AppHandle, raw_url: &str) {
         return;
     };
     let q = parse_query_params(raw_url);
-    let tok = q
-        .get("access_token")
-        .or_else(|| q.get("token"))
-        .cloned()
-        .filter(|s| !s.is_empty());
+    let code = q.get("code").cloned().filter(|s| valid_handoff_code(s));   // F28: a code, never a token
     let err = q.get("error").cloned().filter(|s| !s.is_empty());
-    if tok.is_none() && err.is_none() {
+    if code.is_none() && err.is_none() {
         return;
     }
     let vert = q.get("vertical").cloned().filter(|s| !s.is_empty());
@@ -2458,27 +2434,12 @@ fn resolve_pending_oauth_from_deep_link(app: &AppHandle, raw_url: &str) {
         .or_else(|| q.get("app_state"))
         .cloned()
         .filter(|s| !s.is_empty());
-    let refresh_tok = q.get("refresh_token").cloned().filter(|s| !s.is_empty());
-    let expires_at = q.get("expires_at").cloned().filter(|s| !s.is_empty());
-    let expires_in = q.get("expires_in").cloned().filter(|s| !s.is_empty());
-
     let state_mgr = app.state::<DesktopState>();
     let target_key = req_state.or_else(|| state_mgr.latest_oauth_state.lock().ok().and_then(|g| g.clone()));
     if let Some(key) = target_key {
         let entry_opt = state_mgr.oauth_pending.lock().ok().and_then(|m| m.get(&key).cloned());
         if let Some(entry) = entry_opt {
-            let (payload, _) = build_oauth_result_payload(
-                scheme,
-                &key,
-                tok,
-                vert,
-                next_p,
-                err,
-                refresh_tok,
-                expires_at,
-                expires_in,
-                None,
-            );
+            let (payload, _) = build_oauth_result_payload(scheme, &key, code, vert, next_p, err, None);
             if let Ok(mut res) = entry.result.lock() {
                 *res = Some(payload);
             }
@@ -2494,6 +2455,25 @@ fn handle_deep_link_args(app: &AppHandle, args: &[String]) {
     }
 }
 
+const OLLAMA_MIN_CTX: usize = 16_384;
+const OLLAMA_MAX_CTX: usize = 65_536;
+
+/// How much text Ollama must keep in view for this turn. Without `num_ctx` it keeps 4,096 tokens and silently drops the rest of the
+/// prompt, so the model answers without having read the request. Fixed steps (16k, 32k, 64k): a different size reloads the model.
+fn ollama_num_ctx(system: &str, prompt: &str, max_tokens: u32) -> Result<usize, String> {
+    let chars = system.chars().count() + prompt.chars().count();
+    let input = chars * 2 / 5 + 256; // 2.5 characters a token: on the safe side for Spanish, English and code
+    if input + 1024 > OLLAMA_MAX_CTX {
+        return Err("This request is too long for the local model".to_string());
+    }
+    let need = input + max_tokens as usize;
+    let mut ctx = OLLAMA_MIN_CTX;
+    while ctx < need && ctx < OLLAMA_MAX_CTX {
+        ctx *= 2;
+    }
+    Ok(ctx)
+}
+
 #[tauri::command]
 async fn execute_local_model_step(req: LocalStepRequest) -> Result<Value, String> {
     ACTIVE_LOCAL_TASKS.fetch_add(1, Ordering::SeqCst);
@@ -2506,7 +2486,7 @@ async fn execute_local_model_step_inner(req: LocalStepRequest) -> Result<Value, 
     let pid = req.provider.trim().to_lowercase();
     // bloque 11: a signed-in local CLI used as the model (its own session on this computer; no key leaves it)
     if let Some(bridge) = pid.strip_prefix("cli:") {
-        let text = hands::cli_as_model(bridge, &req.system, &req.prompt, None).await?;
+        let text = hands::cli_as_model_run(bridge, &req.model, &req.system, &req.prompt, None, None).await?;
         return Ok(json!({ "ok": true, "text": text, "provider": format!("cli:{}", bridge), "model": bridge }));
     }
     let client = reqwest::Client::builder()
@@ -2522,11 +2502,13 @@ async fn execute_local_model_step_inner(req: LocalStepRequest) -> Result<Value, 
         } else {
             req.model.trim().to_string()
         };
+        let num_ctx = ollama_num_ctx(&req.system, &req.prompt, max_tok)?;
         let resp = client
             .post("http://127.0.0.1:11434/api/chat")
             .json(&json!({
                 "model": model,
                 "stream": false,
+                "options": { "num_ctx": num_ctx },
                 "messages": [
                     { "role": "system", "content": req.system },
                     { "role": "user", "content": req.prompt }
@@ -4621,6 +4603,16 @@ mod tests {
     use super::*;
 
     #[test]
+    fn test_ollama_context_holds_the_whole_prompt() {
+        assert_eq!(ollama_num_ctx("", "hola", 1024), Ok(OLLAMA_MIN_CTX));
+        // the prompt that used to be cut: about 6,000 tokens plus 8,192 for the answer
+        assert_eq!(ollama_num_ctx(&"a".repeat(12_000), &"b".repeat(6_000), 8192), Ok(16_384));
+        assert_eq!(ollama_num_ctx(&"a".repeat(30_000), &"b".repeat(10_000), 8192), Ok(32_768));
+        assert_eq!(ollama_num_ctx("", &"á".repeat(120_000), 8192), Ok(65_536));
+        assert!(ollama_num_ctx("", &"a".repeat(200_000), 8192).is_err());
+    }
+
+    #[test]
     fn test_native_keyring_roundtrip() {
         let provider = "gemini_ai_studio";
         let _ = delete_local_key(provider.to_string());
@@ -5125,5 +5117,33 @@ mod tests {
         let bl = catalog.iter().find(|t| t.id == "blender").unwrap();
         assert_eq!(bl.name, "Blender");
         assert!(!bl.replaces_cloud.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod f28_handoff_tests {
+    use super::*;
+
+    #[test]
+    fn callback_address_never_carries_a_token() {
+        let code = "AbCdEfGhIjKlMnOpQrStUvWxYz0123456789_-abcd".to_string();
+        let (payload, url) = build_oauth_result_payload("neo", "chal", Some(code.clone()), Some("music".into()), Some("/app/studio".into()), None, None);
+        assert!(url.starts_with("neo://auth/callback?code="));
+        assert!(!url.contains("token"));
+        assert_eq!(payload.get("ok").and_then(|v| v.as_bool()), Some(true));
+        assert_eq!(payload.get("code").and_then(|v| v.as_str()), Some(code.as_str()));
+        assert!(payload.get("access_token").is_none() && payload.get("refresh_token").is_none());
+    }
+
+    #[test]
+    fn only_well_formed_codes_and_states() {
+        assert!(valid_handoff_code("AbCdEfGhIjKlMnOpQrStUvWxYz0123456789_-abcd"));
+        assert!(!valid_handoff_code("short"));
+        assert!(!valid_handoff_code("eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.sig-with.dots-and-more-chars"));
+        assert!(valid_oauth_state("E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"));
+        assert!(!valid_oauth_state("bad state!"));
+        let (payload, url) = build_oauth_result_payload("neo", "st", None, None, None, Some("update_app".into()), None);
+        assert_eq!(payload.get("ok").and_then(|v| v.as_bool()), Some(false));
+        assert!(url.contains("error=update_app"));
     }
 }

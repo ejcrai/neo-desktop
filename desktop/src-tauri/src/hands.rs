@@ -614,16 +614,25 @@ pub fn find_cli(bridge: &str) -> Option<PathBuf> {
 
 /// Runs a CLI as a model (used by execute_local_model_step for providers named «cli:claude», «cli:codex», «cli:gemini»).
 pub async fn cli_as_model(bridge: &str, system: &str, prompt: &str, cwd: Option<PathBuf>) -> Result<String, String> {
-    cli_as_model_run(bridge, system, prompt, cwd, None).await
+    cli_as_model_run(bridge, "", system, prompt, cwd, None).await
 }
 
-pub async fn cli_as_model_run(bridge: &str, system: &str, prompt: &str, cwd: Option<PathBuf>, run_id: Option<String>) -> Result<String, String> {
+/// F29: the level's model for a CLI. Only a plain model name is passed (never an option).
+fn cli_model_args(model: &str) -> Vec<String> {
+    let m = model.trim();
+    let plain = !m.is_empty() && m.len() <= 80 && !m.starts_with('-') && m.chars().all(|c| c.is_ascii_alphanumeric() || "._:-".contains(c));
+    if plain { vec!["--model".into(), m.to_string()] } else { Vec::new() }
+}
+
+pub async fn cli_as_model_run(bridge: &str, model: &str, system: &str, prompt: &str, cwd: Option<PathBuf>, run_id: Option<String>) -> Result<String, String> {
     let bin = find_cli(bridge).ok_or_else(|| format!("The {} CLI is not installed on this computer", bridge))?;
     let full = format!("{}\n\n{}", system.trim(), prompt.trim());
     if full.trim().is_empty() {
         return Err("The prompt for the CLI is empty".to_string());
     }
-    let args = cli_args_stdin(bridge, false)?;
+    let mut args = cli_args_stdin(bridge, false)?;
+    let at = if bridge == "codex" { 1 } else { 0 };             // codex exec --model X …; claude and gemini take it first
+    args.splice(at..at, cli_model_args(model));
     let cmd = crate::build_tokio_process_command(&bin, &args);
     let dir = cwd.filter(|p| p.is_dir()).or_else(home_dir).unwrap_or_else(std::env::temp_dir);
     let res = run_process_io(cmd, &dir, MAX_TIMEOUT_S, run_id, MODEL_OUT_BYTES, Some(full)).await;
@@ -661,6 +670,9 @@ fn antigravity_exe() -> Option<PathBuf> {
         crate::find_in_path(&["antigravity"])
     }
 }
+
+/// F29 (A30): Antigravity is an app; it gives NEO no engine, and NEO says so.
+pub fn antigravity_installed() -> bool { antigravity_exe().is_some() }
 
 fn capcut_installed() -> bool {
     #[cfg(windows)]
@@ -1153,8 +1165,8 @@ pub async fn hands_model(app: AppHandle, state: State<'_, DesktopState>, req: Ha
     let run_id = req.run_id.clone().filter(|s| !s.trim().is_empty());
     if let Some(bridge) = pid.strip_prefix("cli:") {
         let cwd = current_roots(&app, &state).first().map(|r| r.path.clone());
-        let text = cli_as_model_run(bridge, &req.system, &req.prompt, cwd, run_id).await?;
-        return Ok(json!({ "ok": true, "text": text, "provider": format!("cli:{}", bridge), "model": bridge }));
+        let text = cli_as_model_run(bridge, &req.model, &req.system, &req.prompt, cwd, run_id).await?;
+        return Ok(json!({ "ok": true, "text": text, "provider": format!("cli:{}", bridge), "model": if req.model.trim().is_empty() { bridge } else { req.model.trim() } }));
     }
     // v10.9.0 · Vía 2: the turn goes to the person's open app through the local bridge (only when they turned it on)
     if pid == "bridge" {

@@ -2,7 +2,7 @@
 //!
 //! The brain (the role order, the prompts, the guard, the Black Box) stays on NEO's server. Here only the hands run:
 //! files (list, read, write, edit, search, move, mkdir, trash), commands that can be cancelled, the local CLIs the person
-//! already signed in to (claude, codex, gemini), opening a folder in an installed app, and tool detection.
+//! already signed in to (claude, codex, gemini, Antigravity's agy), opening a folder in an installed app, and tool detection.
 //! Every path is resolved inside the folders the person authorized once (one folder, several folders or the whole home
 //! folder), with a fixed exclusion list that is never read or written. Errors carry their real cause: nothing is swallowed.
 
@@ -591,6 +591,10 @@ pub fn cli_args(bridge: &str, prompt: &str, agent: bool) -> Result<Vec<String>, 
         ("codex", true) => vec!["exec".into(), "--full-auto".into(), "--skip-git-repo-check".into(), p],
         ("gemini", false) => vec!["-p".into(), p],
         ("gemini", true) => vec!["-p".into(), p, "--yolo".into()],
+        // agy: «--print=<text>» in one piece, so a prompt that starts with «-» is never read as an option
+        // never slash commands or skills from a text NEO or the model wrote; headless agy denies what would need a prompt (commands)
+        ("antigravity", false) => vec!["--disable-slash-commands".into(), format!("--print={}", p)],
+        ("antigravity", true) => vec!["--disable-slash-commands".into(), "--mode".into(), "accept-edits".into(), format!("--print={}", p)],
         _ => return Err(format!("This CLI is not supported: {}", bridge)),
     })
 }
@@ -604,6 +608,9 @@ pub fn cli_args_stdin(bridge: &str, agent: bool) -> Result<Vec<String>, String> 
         ("codex", true) => vec!["exec".into(), "--full-auto".into(), "--skip-git-repo-check".into(), "-".into()],
         ("gemini", false) => vec!["-p".into(), "Follow the instructions given on standard input.".into()],
         ("gemini", true) => vec!["-p".into(), "Follow the instructions given on standard input.".into(), "--yolo".into()],
+        // agy reads the request from standard input when it is not a terminal and answers once, like «--print»
+        ("antigravity", false) => vec!["--disable-slash-commands".into()],
+        ("antigravity", true) => vec!["--disable-slash-commands".into(), "--mode".into(), "accept-edits".into()],
         _ => return Err(format!("This CLI is not supported: {}", bridge)),
     })
 }
@@ -612,7 +619,7 @@ pub fn find_cli(bridge: &str) -> Option<PathBuf> {
     crate::OFFICIAL_CLI_SPECS.iter().find(|s| s.id == bridge).and_then(crate::find_official_cli_binary)
 }
 
-/// Runs a CLI as a model (used by execute_local_model_step for providers named «cli:claude», «cli:codex», «cli:gemini»).
+/// Runs a CLI as a model (used by execute_local_model_step for providers named «cli:claude», «cli:codex», «cli:gemini», «cli:antigravity»).
 pub async fn cli_as_model(bridge: &str, system: &str, prompt: &str, cwd: Option<PathBuf>) -> Result<String, String> {
     cli_as_model_run(bridge, "", system, prompt, cwd, None).await
 }
@@ -642,12 +649,34 @@ pub async fn cli_as_model_run(bridge: &str, model: &str, system: &str, prompt: &
     if res.get("ok").and_then(|v| v.as_bool()) == Some(true) {
         Ok(res.get("stdout").and_then(|v| v.as_str()).unwrap_or("").trim().to_string())
     } else {
-        let why = res
-            .get("error")
-            .and_then(|v| v.as_str())
-            .map(|s| s.to_string())
-            .unwrap_or_else(|| res.get("stderr").and_then(|v| v.as_str()).unwrap_or("").chars().take(600).collect());
-        Err(format!("{} CLI failed: {}", bridge, why))
+        Err(format!("{} CLI failed: {}", bridge, cli_failure_text(&res)))
+    }
+}
+
+/// 10.9.6 · why a CLI failed, in its own words. Some CLIs (Claude Code with a model the plan does not include, «requires usage credits»)
+/// write the reason to standard output and nothing to standard error: before, NEO showed only «claude CLI failed:».
+pub fn cli_failure_text(res: &Value) -> String {
+    let pick = |k: &str| res.get(k).and_then(|v| v.as_str()).map(str::trim).unwrap_or("").to_string();
+    // an error starts with its reason (agy: «error: invalid model selection …» then the list of models); a CLI's own output ends with it
+    let head = |s: String| -> String { s.chars().take(600).collect() };
+    let tail = |s: String| -> String {
+        let n = s.chars().count();
+        if n > 600 { s.chars().skip(n - 600).collect() } else { s }
+    };
+    let (err, se, so) = (pick("error"), pick("stderr"), pick("stdout"));
+    if !err.is_empty() {
+        return head(err);
+    }
+    match (se.is_empty(), so.is_empty()) {
+        (false, true) => return head(se),
+        (true, false) => return tail(so),
+        // a warning on stderr must not hide the reason on stdout (10.9.6 review): both
+        (false, false) => return format!("{} | {}", se.chars().take(300).collect::<String>(), tail(so).chars().rev().take(300).collect::<Vec<_>>().into_iter().rev().collect::<String>()),
+        _ => {}
+    }
+    match res.get("exit_code").and_then(|v| v.as_i64()) {
+        Some(c) => format!("it ended with code {} and said nothing", c),
+        None => "it ended without saying why".to_string(),
     }
 }
 
@@ -671,7 +700,7 @@ fn antigravity_exe() -> Option<PathBuf> {
     }
 }
 
-/// F29 (A30): Antigravity is an app; it gives NEO no engine, and NEO says so.
+/// F29 (A30): the Antigravity app gives NEO no engine by itself; since 10.9.6 its command line «agy» does (OFFICIAL_CLI_SPECS «antigravity»).
 pub fn antigravity_installed() -> bool { antigravity_exe().is_some() }
 
 fn capcut_installed() -> bool {
@@ -769,12 +798,12 @@ async fn detect_tools() -> Value {
         }
     }
     let mut clis = serde_json::Map::new();
-    for id in ["claude", "codex", "gemini"] {
+    for id in ["claude", "codex", "gemini", "antigravity"] {
         let hit = find_cli(id);
         clis.insert(id.to_string(), json!({ "installed": hit.is_some(), "path": hit.map(|p| crate::clean_display_path(&p)) }));
     }
     let apps = json!({
-        "antigravity": { "installed": antigravity_exe().is_some(), "can": "open_folder" },
+        "antigravity": { "installed": antigravity_exe().is_some(), "can": if find_cli("antigravity").is_some() { "open_folder_and_engine" } else { "open_folder" } },
         "capcut": { "installed": capcut_installed(), "can": "open_file" },
     });
     let client = reqwest::Client::builder().timeout(Duration::from_millis(900)).build().ok();
@@ -1946,6 +1975,27 @@ mod tests {
         assert_eq!(cli_args_stdin("claude", false).unwrap(), vec!["-p".to_string()]);
         assert_eq!(cli_args_stdin("codex", false).unwrap().last().unwrap(), "-");
         assert!(cli_args_stdin("other", false).is_err());
+        // 10.9.6 · Antigravity's agy: the request on standard input, no prompt argument; the agent edits the folder in «accept-edits»
+        assert_eq!(cli_args_stdin("antigravity", false).unwrap(), vec!["--disable-slash-commands".to_string()]);
+        assert_eq!(cli_args_stdin("antigravity", true).unwrap(), vec!["--disable-slash-commands".to_string(), "--mode".to_string(), "accept-edits".to_string()]);
+        assert_eq!(cli_args("antigravity", "-x hola", false).unwrap(), vec!["--disable-slash-commands".to_string(), "--print=-x hola".to_string()]);
+    }
+
+    #[test]
+    fn a_cli_failure_says_what_the_cli_said() {
+        // 10.9.6 · Claude Code writes «requires usage credits» to stdout and nothing to stderr: the reason must still reach the person
+        let r = json!({"ok": false, "exit_code": 1, "stdout": "Fable 5.2 requires usage credits.", "stderr": ""});
+        assert_eq!(cli_failure_text(&r), "Fable 5.2 requires usage credits.");
+        let r = json!({"ok": false, "exit_code": 1, "stdout": "requires usage credits", "stderr": "warning: x"});
+        assert_eq!(cli_failure_text(&r), "warning: x | requires usage credits");
+        let r = json!({"ok": false, "exit_code": 1, "stdout": "", "stderr": format!("error: invalid model selection (--model \"x\"){}", " gemini".repeat(200))});
+        assert!(cli_failure_text(&r).starts_with("error: invalid model selection"));
+        let r = json!({"ok": false, "exit_code": 2, "stdout": "  ", "stderr": ""});
+        assert!(cli_failure_text(&r).contains("code 2"));
+        let long = "x".repeat(900) + "END";
+        let r = json!({"ok": false, "stdout": long, "stderr": ""});
+        let t = cli_failure_text(&r);
+        assert!(t.ends_with("END") && t.chars().count() == 600);
     }
 
     #[tokio::test]

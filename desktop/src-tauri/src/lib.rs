@@ -3163,6 +3163,19 @@ const OFFICIAL_CLI_SPECS: &[OfficialCliSpec] = &[
         macos_paths: &["/opt/homebrew/bin/gemini", "/usr/local/bin/gemini"],
         linux_paths: &["/usr/local/bin/gemini", "/usr/bin/gemini"],
     },
+    // 10.9.6 (Eduardo, 18-dic) · Antigravity's own command line, «agy»: it reads the request on standard input and works in the folder
+    // with the person's Google session. The Antigravity app itself (Antigravity.exe) is only «open the folder in».
+    OfficialCliSpec {
+        id: "antigravity",
+        name: "Antigravity CLI",
+        channel: "cli",
+        bins: &["agy"],
+        win_localappdata: &[r"agy\bin\agy.exe"],
+        win_appdata: &[],
+        win_userprofile: &[r".local\bin\agy.exe"],
+        macos_paths: &["/opt/homebrew/bin/agy", "/usr/local/bin/agy"],
+        linux_paths: &["/usr/local/bin/agy", "/usr/bin/agy"],
+    },
 ];
 
 fn build_tokio_process_command(bin: &Path, args: &[String]) -> tokio::process::Command {
@@ -3290,6 +3303,13 @@ pub fn find_bundled_cli(id: &str) -> Option<PathBuf> {
 }
 
 fn find_official_cli_binary_raw(spec: &OfficialCliSpec) -> Option<PathBuf> {
+    // 10.9.6 (Eduardo, 18-dic): the Claude Code that the Claude app brings comes first, like Codex inside the ChatGPT app; a separate CLI
+    // only when the app is not there.
+    if spec.id == "claude" {
+        if let Some(hit) = find_bundled_cli("claude") {
+            return Some(hit);
+        }
+    }
     if let Some(hit) = find_in_path(spec.bins) {
         return Some(hit);
     }
@@ -3359,6 +3379,7 @@ async fn open_cli_login(id: String) -> Result<Value, String> {
     let verb: &[&str] = match spec.id {
         "claude" => &["auth", "login"],
         "codex" => &["login"],
+        "antigravity" => &["login"],
         _ => &[],
     };
     #[cfg(windows)]
@@ -3467,6 +3488,7 @@ pub fn build_official_cli_args(bridge_id: &str, prompt: &str) -> Result<Vec<Stri
         // v10.9.1 · outside a git folder Codex refuses to run without this flag (the «Run» of the bridge test did nothing)
         "codex" => Ok(vec!["exec".to_string(), "--skip-git-repo-check".to_string(), trimmed.to_string()]),
         "gemini" => Ok(vec!["-p".to_string(), trimmed.to_string()]),
+        "antigravity" => Ok(vec!["--disable-slash-commands".to_string(), format!("--print={}", trimmed)]),
         _ => Err(format!("Unsupported official CLI bridge: {}", bridge_id)),
     }
 }
@@ -4965,6 +4987,8 @@ mod tests {
         assert!(is_claude_desktop_app(std::path::Path::new("/Applications/Claude.app/Contents/MacOS/Claude")));
         assert!(!is_claude_desktop_app(std::path::Path::new("C:/Users/a/.local/bin/claude.exe")));
         assert!(build_official_cli_args("unknown", "hi").is_err());
+        assert_eq!(build_official_cli_args("antigravity", " hi ").unwrap(), vec!["--disable-slash-commands".to_string(), "--print=hi".to_string()]);
+        assert!(OFFICIAL_CLI_SPECS.iter().any(|s| s.id == "antigravity" && s.bins == ["agy"]));
     }
 
     #[test]

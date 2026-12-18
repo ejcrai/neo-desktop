@@ -1262,6 +1262,26 @@ fn detect_blender_path() -> Option<(PathBuf, Option<String>)> {
     None
 }
 
+/// 17-dic «no fingir»: the browser NEO renders its own pages with (`render.page`): Edge first, which every Windows has, then Chrome.
+/// Only its program: it always runs with an empty profile of its own, offline, never with the person's profile or sessions.
+pub fn find_local_browser() -> Option<(String, PathBuf)> {
+    for id in ["msedge", "chrome"] {
+        let Some(spec) = LOCAL_TOOL_CATALOG.iter().find(|s| s.id == id) else { continue };
+        if let (Some(p), _) = probe_spec_path(spec) {
+            #[cfg(target_os = "macos")]
+            let p = if p.extension().map(|e| e == "app").unwrap_or(false) {
+                p.join("Contents/MacOS").join(if id == "msedge" { "Microsoft Edge" } else { "Google Chrome" })
+            } else {
+                p
+            };
+            if p.is_file() {
+                return Some((id.to_string(), p));
+            }
+        }
+    }
+    None
+}
+
 #[allow(dead_code)]
 struct LocalToolSpec {
     id: &'static str,
@@ -1993,6 +2013,7 @@ async fn probe_local_compute(app: AppHandle, state: State<'_, DesktopState>) -> 
             "ffmpeg": ffmpeg_res.0,
         },
         "detected_tools": detected_tools,
+        "render": { "ready": find_local_browser().is_some() },      // 17-dic: render.page can turn the folder's HTML/SVG into PNG or PDF
         "installed_tools": installed_tools_json,
         "workspace_dir": ws_dir,
     }))

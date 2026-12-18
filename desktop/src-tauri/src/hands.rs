@@ -799,6 +799,464 @@ async fn detect_tools() -> Value {
     json!({ "ok": true, "tools": tools, "clis": clis, "apps": apps, "compute": compute, "os": std::env::consts::OS })
 }
 
+// ---------------------------------------------------------------- «no fingir» (17-dic-2026): what a piece really is
+
+/// The media kind a file name promises, or None for names that may hold text (an .svg or an .html is text).
+pub fn promised_kind(path: &str) -> Option<&'static str> {
+    let base = path.rsplit(['/', '\\']).next().unwrap_or(path);
+    let base = base.split(':').next().unwrap_or(base).trim_end_matches(['.', ' ']);   // «x.png.», «x.png::$DATA»: Windows stores x.png
+    let ext = Path::new(base).extension()?.to_string_lossy().to_lowercase();
+    Some(match ext.as_str() {
+        "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "tif" | "tiff" | "ico" | "avif" | "heic" => "image",
+        "pdf" => "pdf",
+        "mp3" | "wav" | "ogg" | "flac" | "m4a" | "aac" | "opus" => "audio",
+        "mp4" | "mov" | "webm" | "mkv" | "avi" | "m4v" => "video",
+        "docx" | "xlsx" | "pptx" => "document",
+        "zip" => "archive",
+        _ => return None,
+    })
+}
+
+/// (kind, format) the first bytes really are.
+pub fn sniff(h: &[u8]) -> (Option<&'static str>, Option<&'static str>) {
+    let at = |i: usize, s: &[u8]| h.len() >= i + s.len() && &h[i..i + s.len()] == s;
+    if at(0, b"\x89PNG\r\n\x1a\n") { return (Some("image"), Some("png")); }
+    if at(0, b"\xff\xd8\xff") { return (Some("image"), Some("jpeg")); }
+    if at(0, b"GIF87a") || at(0, b"GIF89a") { return (Some("image"), Some("gif")); }
+    if at(0, b"RIFF") && at(8, b"WEBP") { return (Some("image"), Some("webp")); }
+    if at(0, b"RIFF") && at(8, b"WAVE") { return (Some("audio"), Some("wav")); }
+    if at(0, b"RIFF") && at(8, b"AVI ") { return (Some("video"), Some("avi")); }
+    if at(0, b"BM") { return (Some("image"), Some("bmp")); }
+    if at(0, b"II*\x00") || at(0, b"MM\x00*") { return (Some("image"), Some("tiff")); }
+    if at(0, b"\x00\x00\x01\x00") { return (Some("image"), Some("ico")); }
+    if at(4, b"ftyp") {
+        if at(8, b"avif") || at(8, b"avis") { return (Some("image"), Some("avif")); }
+        if [b"heic", b"heix", b"hevc", b"heim", b"heis", b"hevm", b"hevs", b"mif1", b"msf1"].iter().any(|b| at(8, *b)) { return (Some("image"), Some("heic")); }
+        if at(8, b"M4A ") || at(8, b"M4B ") { return (Some("audio"), Some("m4a")); }
+        return (Some("video"), Some("mp4"));
+    }
+    if at(0, b"\x1a\x45\xdf\xa3") { return (Some("video"), Some("webm")); }
+    if at(0, b"%PDF-") { return (Some("pdf"), Some("pdf")); }
+    if at(0, b"ID3") || (h.len() > 1 && h[0] == 0xFF && h[1] & 0xE0 == 0xE0) { return (Some("audio"), Some("mp3")); }
+    if at(0, b"OggS") { return (Some("audio"), Some("ogg")); }
+    if at(0, b"fLaC") { return (Some("audio"), Some("flac")); }
+    if at(0, b"PK\x03\x04") { return (Some("archive"), Some("zip")); }
+    (None, None)
+}
+
+fn image_size(fmt: &str, b: &[u8]) -> Option<(u32, u32)> {
+    let be32 = |i: usize| u32::from_be_bytes([b[i], b[i + 1], b[i + 2], b[i + 3]]);
+    let be16 = |i: usize| u16::from_be_bytes([b[i], b[i + 1]]) as u32;
+    let le16 = |i: usize| u16::from_le_bytes([b[i], b[i + 1]]) as u32;
+    let le24 = |i: usize| (b[i] as u32) | ((b[i + 1] as u32) << 8) | ((b[i + 2] as u32) << 16);
+    match fmt {
+        "png" if b.len() >= 24 && &b[12..16] == b"IHDR" => Some((be32(16), be32(20))),
+        "gif" if b.len() >= 10 => Some((le16(6), le16(8))),
+        "webp" if b.len() >= 30 => match &b[12..16] {
+            b"VP8X" => Some((1 + le24(24), 1 + le24(27))),
+            b"VP8 " if &b[23..26] == b"\x9d\x01\x2a" => Some((le16(26) & 0x3FFF, le16(28) & 0x3FFF)),
+            b"VP8L" if b[20] == 0x2F => {
+                let bits = u32::from_le_bytes([b[21], b[22], b[23], b[24]]);
+                Some(((bits & 0x3FFF) + 1, ((bits >> 14) & 0x3FFF) + 1))
+            }
+            _ => None,
+        },
+        "jpeg" => {
+            let mut i = 2usize;
+            while i + 9 < b.len() {
+                if b[i] != 0xFF { i += 1; continue; }
+                let m = b[i + 1];
+                if m == 0xD8 || m == 0x01 || (0xD0..=0xD7).contains(&m) { i += 2; continue; }
+                if matches!(m, 0xC0..=0xC3 | 0xC5..=0xC7 | 0xC9..=0xCB | 0xCD..=0xCF) {
+                    return Some((be16(i + 7), be16(i + 5)));
+                }
+                i += 2 + be16(i + 2) as usize;
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+fn pdf_pages(data: &[u8]) -> u64 {
+    let d = &data[..data.len().min(4_000_000)];
+    let find = |hay: &[u8], pat: &[u8]| hay.windows(pat.len()).position(|w| w == pat);
+    let skip_ws = |mut k: usize| { while k < d.len() && d[k].is_ascii_whitespace() { k += 1; } k };
+    let (mut best, mut pages, mut from) = (0u64, 0u64, 0usize);
+    while let Some(i) = find(&d[from..], b"/Type") {
+        let at = from + i;
+        let k = skip_ws(at + 5);
+        if d[k..].starts_with(b"/Pages") {
+            let win = &d[at.saturating_sub(400)..(at + 400).min(d.len())];
+            if let Some(c) = find(win, b"/Count") {
+                let mut n = 0u64;
+                let mut q = c + 6;
+                while q < win.len() && win[q].is_ascii_whitespace() { q += 1; }
+                while q < win.len() && win[q].is_ascii_digit() { n = n.saturating_mul(10).saturating_add((win[q] - b'0') as u64); q += 1; }
+                best = best.max(n);
+            }
+        } else if d[k..].starts_with(b"/Page") {
+            pages += 1;
+        }
+        from = at + 5;
+    }
+    if best > 0 { best } else { pages }
+}
+
+fn read_head_tail(p: &Path) -> std::io::Result<(Vec<u8>, u64)> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut f = fs::File::open(p)?;
+    let size = f.metadata()?.len();
+    let mut head = Vec::new();
+    (&mut f).take(4_000_000).read_to_end(&mut head)?;
+    if size > head.len() as u64 {
+        f.seek(SeekFrom::Start(size.saturating_sub(2048).max(head.len() as u64)))?;
+        f.read_to_end(&mut head)?;
+    }
+    Ok((head, size))
+}
+
+/// What a file is, measured (the same answer `media.inspect_bytes` gives on the server): kind, format, bytes, size, pages, length.
+pub async fn inspect_file(p: &Path) -> Value {
+    let (data, size) = match read_head_tail(p) {         // a long video is never read whole: its head says what it is, its tail closes a PDF
+        Ok(x) => x,
+        Err(e) => return fail(format!("Could not read it: {}", e)),
+    };
+    let (kind, fmt) = sniff(&data);
+    let mut v = json!({ "ok": true, "kind": kind, "format": fmt, "bytes": size });
+    if kind.is_none() {
+        let sample = &data[..data.len().min(8000)];
+        let text = !sample.contains(&0u8) && (std::str::from_utf8(sample).is_ok()
+            || sample.iter().filter(|c| **c == 9 || **c == 10 || **c == 13 || (32..127).contains(*c)).count() * 10 > sample.len() * 9);
+        v["text"] = json!(text);
+        if text {
+            v["head"] = json!(String::from_utf8_lossy(&sample[..sample.len().min(240)]).to_string());
+        }
+    }
+    if let Some((w, h)) = fmt.and_then(|f| image_size(f, &data)).filter(|(w, h)| *w > 0 && *h > 0) {
+        v["width"] = json!(w);
+        v["height"] = json!(h);
+    }
+    if fmt == Some("pdf") {
+        v["pages"] = json!(pdf_pages(&data));
+        v["complete"] = json!(data[data.len().saturating_sub(2048)..].windows(5).any(|w| w == b"%%EOF"));
+    }
+    if matches!(kind, Some("audio") | Some("video")) {
+        if let Some(ffprobe) = crate::find_in_path(&["ffprobe"]) {
+            let mut c = crate::build_tokio_process_command(&ffprobe, &[
+                "-v".into(), "error".into(), "-show_entries".into(), "format=duration".into(), "-of".into(), "csv=p=0".into(), p.to_string_lossy().to_string(),
+            ]);
+            c.stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::null()).kill_on_drop(true);
+            if let Ok(Ok(out)) = tokio::time::timeout(Duration::from_secs(15), c.output()).await {
+                if let Ok(d) = String::from_utf8_lossy(&out.stdout).trim().parse::<f64>() {
+                    v["duration_s"] = json!(d);
+                }
+            }
+        }
+    }
+    v
+}
+
+/// The local files a page names (src, srcset, poster, data, <link href>, url(), @import, SVG href), to copy them beside it. This scan is
+/// never the barrier: the copy is served by NEO itself on 127.0.0.1 (http), and an http page cannot open file:// nor, through the dead proxy,
+/// any other address. What the scan misses only goes missing from the picture.
+pub fn page_refs(text: &str) -> Vec<String> {
+    let low = text.to_ascii_lowercase();                     // same byte offsets as `text`: the values keep their case
+    let mut local = Vec::new();
+    for key in ["src", "srcset", "poster", "data", "href", "url(", "@import", "imagesrcset"] {
+        let mut from = 0usize;
+        while let Some(i) = low[from..].find(key) {
+            let start = from + i;
+            from = start + key.len();
+            if !key.ends_with('(') && !key.starts_with('@') {
+                let before = low[..start].chars().last();
+                if before.map(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_').unwrap_or(false) { continue; }
+            }
+            let mut k = from;
+            let b = low.as_bytes();
+            while k < b.len() && b[k].is_ascii_whitespace() { k += 1; }
+            if !key.ends_with('(') && !key.starts_with('@') {
+                if k >= b.len() || b[k] != b'=' { continue; }
+                k += 1;
+                while k < b.len() && b[k].is_ascii_whitespace() { k += 1; }
+            }
+            let quote = b.get(k).copied().filter(|c| *c == b'"' || *c == b'\'');
+            if quote.is_some() { k += 1; }
+            let end = (k..b.len()).find(|&j| match quote { Some(q) => b[j] == q, None => matches!(b[j], b'"' | b'\'' | b')' | b'>' | b';') || b[j].is_ascii_whitespace() })
+                .unwrap_or(b.len());
+            if !text.is_char_boundary(k) || !text.is_char_boundary(end) { continue; }
+            let raw = &text[k..end];
+            let vals: Vec<&str> = if key.contains("srcset") { raw.split(',').filter_map(|p| p.split_whitespace().next()).collect() } else { vec![raw] };
+            for v in vals {
+                let v = v.trim().split(['?', '#']).next().unwrap_or("");
+                if !v.is_empty() && !v.contains(':') && !v.starts_with('/') && !v.starts_with('\\') && !v.split(['/', '\\']).any(|s| s == "..") {
+                    local.push(v.replace("%20", " "));
+                }
+            }
+        }
+    }
+    local
+}
+
+/// A path as the browser wants it: without Windows' «\\?\» prefix.
+fn plain_path(p: &Path) -> PathBuf {
+    let s = p.to_string_lossy();
+    if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+        return PathBuf::from(format!(r"\\{}", rest));
+    }
+    s.strip_prefix(r"\\?\").map(PathBuf::from).unwrap_or_else(|| p.to_path_buf())
+}
+
+/// Copies the page and the files it names (inside the page's folder, never through a link) to `dest`. Folders, missing files and
+/// anything outside are skipped: they only go missing from the picture.
+fn isolate_page(src: &Path, dest: &Path) -> Result<String, String> {
+    let root = fs::canonicalize(src.parent().ok_or("the page has no folder")?).map_err(|e| e.to_string())?;
+    let name = src.file_name().ok_or("the page has no name")?.to_string_lossy().to_string();
+    let mut queue = vec![name.clone()];
+    let mut seen = std::collections::HashSet::new();
+    let mut total = 0u64;
+    while let Some(rel) = queue.pop() {
+        if seen.len() >= 400 || !seen.insert(rel.clone()) { continue; }
+        let path = root.join(&rel);
+        let Ok(meta) = fs::symlink_metadata(&path) else { continue };
+        if meta.file_type().is_symlink() || !meta.is_file() { continue; }
+        let Ok(real) = fs::canonicalize(&path) else { continue };
+        if !real.starts_with(&root) { continue; }
+        total += meta.len();
+        if total > 64 * 1024 * 1024 { return Err("the page loads more than 64 MB".into()); }
+        let to = dest.join(&rel);
+        if let Some(parent) = to.parent() { fs::create_dir_all(parent).map_err(|e| e.to_string())?; }
+        fs::copy(&real, &to).map_err(|e| e.to_string())?;
+        if let Ok(text) = fs::read_to_string(&real) {        // any text file may name more files, whatever its extension
+            let base = Path::new(&rel).parent().map(|p| p.to_string_lossy().replace('\\', "/")).unwrap_or_default();
+            for r in page_refs(&text) {
+                let r = r.replace('\\', "/");
+                queue.push(if base.is_empty() { r } else { format!("{}/{}", base, r) });
+            }
+        }
+    }
+    Ok(name)
+}
+
+fn mime_for(name: &str) -> &'static str {
+    match Path::new(name).extension().map(|e| e.to_string_lossy().to_lowercase()).as_deref() {
+        Some("html") | Some("htm") => "text/html; charset=utf-8",
+        Some("svg") => "image/svg+xml",
+        Some("css") => "text/css; charset=utf-8",
+        Some("png") => "image/png",
+        Some("jpg") | Some("jpeg") => "image/jpeg",
+        Some("gif") => "image/gif",
+        Some("webp") => "image/webp",
+        Some("woff2") => "font/woff2",
+        Some("woff") => "font/woff",
+        Some("ttf") => "font/ttf",
+        Some("otf") => "font/otf",
+        _ => "application/octet-stream",
+    }
+}
+
+fn percent_decode(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%' && i + 2 < b.len() && b[i + 1].is_ascii_hexdigit() && b[i + 2].is_ascii_hexdigit() {
+            let hex = |c: u8| (c as char).to_digit(16).unwrap_or(0) as u8;
+            out.push(hex(b[i + 1]) * 16 + hex(b[i + 2]));
+            i += 3;
+            continue;
+        }
+        out.push(b[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).to_string()
+}
+
+/// NEO's own tiny server for one render: 127.0.0.1 only, GET only, files of `dir` only (no «..», no links out), closed after the render.
+async fn serve_folder(dir: PathBuf) -> std::io::Result<(u16, tokio::task::JoinHandle<()>)> {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let port = listener.local_addr()?.port();
+    let root = fs::canonicalize(&dir)?;
+    let task = tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, peer)) = listener.accept().await else { break };
+            if !peer.ip().is_loopback() { continue; }
+            let root = root.clone();
+            tokio::spawn(async move {
+                use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                let mut buf = vec![0u8; 8192];
+                let n = match sock.read(&mut buf).await { Ok(n) => n, Err(_) => return };
+                let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                let mut parts = req.split_whitespace();
+                let method = parts.next().unwrap_or("");
+                let target = parts.next().unwrap_or("/");
+                let rel = percent_decode(target.split(['?', '#']).next().unwrap_or("/").trim_start_matches('/'));
+                let body = if method == "GET" && !rel.split(['/', '\\']).any(|s| s == "..") && !rel.contains(':') {
+                    match fs::canonicalize(root.join(&rel)) {
+                        Ok(real) if real.starts_with(&root) && real.is_file() => fs::read(&real).ok(),
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
+                let (status, body) = match body { Some(b) => ("200 OK", b), None => ("404 Not Found", Vec::new()) };
+                // the page may load only its own copied files: no script, no fetch, nothing from another address (18-dic)
+                let csp = "default-src 'self' data: blob:; style-src 'self' 'unsafe-inline' data:; img-src 'self' data: blob:; font-src 'self' data:; \
+                           script-src 'none'; connect-src 'none'; object-src 'none'; frame-src 'self'; form-action 'none'; base-uri 'none'";
+                let head = format!("HTTP/1.1 {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nContent-Security-Policy: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
+                                   status, mime_for(&rel), body.len(), csp);
+                let _ = sock.write_all(head.as_bytes()).await;
+                let _ = sock.write_all(&body).await;
+                let _ = sock.shutdown().await;
+            });
+        }
+    });
+    Ok((port, task))
+}
+
+/// Ends every process started with this render's own `--user-data-dir` (the launcher's hand-off is not its child, so the tree kill
+/// cannot reach it). The profile path is NEO's own random temp folder: the person's browsers never carry it.
+fn kill_profile(profile: &Path) {
+    let p = plain_path(profile).to_string_lossy().to_string();
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        let q = p.replace('\'', "''");
+        let script = format!("Get-CimInstance Win32_Process -Filter \"Name='msedge.exe' or Name='chrome.exe'\" | Where-Object {{ $_.CommandLine -and $_.CommandLine.Contains('{}') }} | ForEach-Object {{ Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }}", q);
+        let _ = std::process::Command::new("powershell").args(["-NoProfile", "-NonInteractive", "-Command", &script])
+            .creation_flags(0x08000000).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status();
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = std::process::Command::new("pkill").args(["-f", &format!("--user-data-dir={}", p)])
+            .stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status();
+    }
+}
+
+/// render.page: an HTML or SVG file of the folder becomes a PNG (screenshot) or a PDF, with the computer's Edge or Chrome, headless,
+/// with an empty profile of its own (never the person's), offline (a copy of the page and the files it names, served by NEO on 127.0.0.1;
+/// every other address goes nowhere and an http page cannot open file://) and inside the authorized folders. CONTAINED: it asks nobody. The result is measured before it is called made.
+async fn render_page(roots: &[HandRoot], a: &Value, run_id: Option<String>) -> Value {
+    let (src, _) = match resolve_in_roots(roots, &arg_str(a, "html").unwrap_or_default(), false) {
+        Ok(x) => x,
+        Err(e) => return fail(e),
+    };
+    let src_ext = src.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
+    if !src.is_file() || !matches!(src_ext.as_str(), "html" | "htm" | "svg") {
+        return fail("render.page needs an existing .html, .htm or .svg file of the folder");
+    }
+    let out_arg = arg_str(a, "out").unwrap_or_default();
+    let low = out_arg.to_lowercase();
+    if out_arg.contains(['|', '<', '>', '"', '*', '?', '\n', '\r', '\t'])
+        || [".png", ".pdf"].iter().any(|e| low.match_indices(e).any(|(i, _)| low[i + 4..].starts_with([' ', ',', ';']))) {
+        return fail("render.page writes ONE file per call: «out» is one path ending in .png or .pdf (for example design/label.png); for a PNG and a PDF, call it twice");
+    }
+    let (out, idx) = match resolve_in_roots(roots, &out_arg, true) {
+        Ok(x) => x,
+        Err(e) => return fail(e),
+    };
+    let ext = out.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
+    if ext != "png" && ext != "pdf" {
+        return fail("render.page writes a .png or a .pdf");
+    }
+    if out.exists() && !arg_bool(a, "overwrite") {
+        return fail(format!("{} already exists: choose another name, or pass overwrite: true", rel_display(roots, idx, &out)));
+    }
+    let Some((browser, exe)) = crate::find_local_browser() else {
+        return fail("There is no Edge or Chrome on this computer: render.page is not available here");
+    };
+    let w = arg_u64(a, "width").unwrap_or(1200).clamp(64, 8000);
+    let h = arg_u64(a, "height").unwrap_or(1600).clamp(64, 8000);
+    let profile = std::env::temp_dir().join(format!("neo-render-{}-{}", std::process::id(), Instant::now().elapsed().as_nanos() ^ (std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0))));
+    if let Some(parent) = out.parent() {
+        if let Err(e) = fs::create_dir_all(parent) {
+            return fail(format!("Could not create the folder: {}", e));
+        }
+    }
+    let page = match isolate_page(&src, &profile.join("page")) {
+        Ok(p) => p,
+        Err(e) => {
+            let _ = fs::remove_dir_all(&profile);
+            return fail(format!("render.page could not prepare the page: {}", e));
+        }
+    };
+    let (port, server) = match serve_folder(profile.join("page")).await {
+        Ok(x) => x,
+        Err(e) => {
+            let _ = fs::remove_dir_all(&profile);
+            return fail(format!("render.page could not serve the page: {}", e));
+        }
+    };
+    let _ = fs::remove_file(&out);                    // overwrite asked for: the result must be this run's
+    if out.exists() {                                  // an old file that cannot be removed (open in another program) never passes as this run's
+        server.abort();
+        let _ = fs::remove_dir_all(&profile);
+        return fail(format!("{} is in use and could not be replaced: close it or choose another name", rel_display(roots, idx, &out)));
+    }
+    // NEO's own dead proxy (18-dic, review): a port NEO holds and that answers nothing, never a port someone else may listen on
+    let (proxy_port, proxy) = match tokio::net::TcpListener::bind("127.0.0.1:0").await {
+        Ok(l) => {
+            let p = l.local_addr().map(|x| x.port()).unwrap_or(9);
+            (p, tokio::spawn(async move { while let Ok((s, _)) = l.accept().await { drop(s); } }))
+        }
+        Err(e) => {
+            server.abort();
+            let _ = fs::remove_dir_all(&profile);
+            return fail(format!("render.page could not hold its offline proxy: {}", e));
+        }
+    };
+    let mut args: Vec<String> = vec![
+        "--headless=new".into(), "--disable-gpu".into(), "--no-first-run".into(), "--no-default-browser-check".into(), "--disable-extensions".into(),
+        "--disable-sync".into(), "--disable-background-networking".into(), "--disable-component-update".into(), "--mute-audio".into(),
+        "--hide-scrollbars".into(), "--disable-features=Translate,OptimizationHints,MediaRouter".into(),   // 18-dic: scriptEnabled=false made Edge write nothing; the page's scripts are stopped by NEO's CSP instead
+        format!("--user-data-dir={}", plain_path(&profile.join("profile")).to_string_lossy()),
+        // offline: every address goes to a dead proxy except NEO's own server for this page; names resolve to nothing (127.0.0.1 excepted: a bare
+        // «MAP *» also blocked NEO's own server, 18-dic); an http page cannot open file://
+        "--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1".into(), format!("--proxy-server=http://127.0.0.1:{}", proxy_port),
+        format!("--proxy-bypass-list=<-loopback>;127.0.0.1:{}", port), "--block-new-web-contents".into(),
+    ];
+    if ext == "png" {
+        args.push(format!("--window-size={},{}", w, h));
+        args.push(format!("--screenshot={}", plain_path(&out).to_string_lossy()));
+    } else {
+        args.push("--no-pdf-header-footer".into());
+        args.push(format!("--print-to-pdf={}", plain_path(&out).to_string_lossy()));
+    }
+    args.push(format!("http://127.0.0.1:{}/{}", port, page.replace('%', "%25").replace(' ', "%20").replace('#', "%23").replace('?', "%3F")));
+    let cwd = std::env::temp_dir();
+    let started = Instant::now();
+    let ran = run_process(crate::build_tokio_process_command(&exe, &args), &cwd, 90, run_id).await;      // at most 90 s
+    // 18-dic (honey test on PC Eiza): Edge's launcher can hand the render to another process of the same empty profile and return at once
+    // with 0 (an update waiting): the file comes a moment later. Only then, wait for it with NEO's page server still up, inside the same
+    // 90 s, until its size holds. A cancel, a time-out or a failed launch stop at once.
+    let handed_off = ran.get("ended").and_then(|e| e.as_str()) == Some("exited") && ran.get("exit_code").and_then(|c| c.as_i64()) == Some(0);
+    let mut last = None;
+    while handed_off && started.elapsed() < Duration::from_secs(90) {
+        match fs::metadata(&out).map(|m| m.len()) {
+            Ok(n) if n > 0 && last == Some(n) => break,
+            Ok(n) => last = Some(n),
+            Err(_) => last = None,
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    kill_profile(&profile.join("profile"));            // whatever still runs with this render's own profile (a handed-off browser) ends here
+    server.abort();
+    proxy.abort();
+    for _ in 0..6 {                                   // the handed-off browser may still hold its profile for a moment
+        if fs::remove_dir_all(&profile).is_ok() || !profile.exists() { break; }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    if !out.is_file() {
+        return json!({ "ok": false, "error": format!("{} did not write {}", browser, rel_display(roots, idx, &out)), "exit_code": ran.get("exit_code"),
+                       "stderr": ran.get("stderr") });
+    }
+    let info = inspect_file(&out).await;
+    let good = info.get("format").and_then(|f| f.as_str()) == Some(if ext == "png" { "png" } else { "pdf" });
+    json!({ "ok": good, "out": rel_display(roots, idx, &out), "bytes": info.get("bytes"), "inspect": info, "browser": browser,
+            "error": if good { Value::Null } else { json!("The file written is not what was asked") } })
+}
+
 // ---------------------------------------------------------------- the tools
 
 pub async fn exec_call(roots: &[HandRoot], call: &HandCall) -> Value {
@@ -863,6 +1321,14 @@ pub async fn exec_call(roots: &[HandRoot], call: &HandCall) -> Value {
                 Err(e) => return fail(e),
             };
             let content = arg_str(a, "content").unwrap_or_default();
+            let asked = arg_str(a, "path").unwrap_or_default();
+            let tail = asked.rsplit(['/', '\\']).next().unwrap_or(&asked);
+            if tail.contains(':') && !(asked.len() > 1 && asked.as_bytes()[1] == b':' && tail.len() == asked.len()) {
+                return fail("A name with «:» writes somewhere other than it says");
+            }
+            if let Some(kind) = promised_kind(&asked).or_else(|| promised_kind(&p.to_string_lossy())) {
+                return fail(format!("{} would be text named as {}: NEO never saves a file that pretends to be what it is not", rel_display(roots, idx, &p), kind));
+            }
             if let Some(parent) = p.parent() {
                 if let Err(e) = fs::create_dir_all(parent) {
                     return fail(format!("Could not create the folder: {}", e));
@@ -979,6 +1445,17 @@ pub async fn exec_call(roots: &[HandRoot], call: &HandCall) -> Value {
             };
             if !from.exists() {
                 return fail(format!("It does not exist: {}", rel_display(roots, fi, &from)));
+            }
+            // «no fingir»: a rename never turns text into media, nor hides real media under a text name
+            let (fk, tk) = (promised_kind(&from.to_string_lossy()), promised_kind(&to.to_string_lossy()));
+            let real = if fk.is_none() && tk.is_some() && from.is_file() {
+                read_head_tail(&from).ok().map(|(b, _)| sniff(&b).0).flatten()
+            } else {
+                None
+            };
+            let same = real == tk || (tk == Some("document") && real == Some("archive")) || (matches!(tk, Some("audio") | Some("video")) && matches!(real, Some("audio") | Some("video")));
+            if fk != tk && (fk.is_some() || tk.is_some()) && !(fk.is_none() && same) {
+                return fail("Renaming does not change what a file is: NEO never moves a file to a name of another kind");
             }
             if is_system_folder(&from) {
                 return fail("A system or browser data folder is never moved");
@@ -1120,6 +1597,19 @@ pub async fn exec_call(roots: &[HandRoot], call: &HandCall) -> Value {
                 Err(e) => fail(e),
             }
         }
+        "fs.inspect" => {
+            let (p, idx) = match resolve_in_roots(roots, &arg_str(a, "path").unwrap_or_default(), false) {
+                Ok(x) => x,
+                Err(e) => return fail(e),
+            };
+            if !p.is_file() {
+                return fail(format!("Not a file: {}", rel_display(roots, idx, &p)));
+            }
+            let mut v = inspect_file(&p).await;
+            v["path"] = json!(rel_display(roots, idx, &p));
+            v
+        }
+        "render.page" => render_page(roots, a, call.run_id.clone()).await,
         "tools.detect" => detect_tools().await,
         other => fail(format!("Unknown tool: {}", other)),
     }
@@ -1295,6 +1785,87 @@ pub fn set_local_pc_access(app: AppHandle, access: String, roots: Option<Vec<Aut
 
 #[cfg(test)]
 mod tests {
+    // «no fingir» (17-dic-2026)
+    #[test]
+    fn media_names_and_bytes() {
+        assert_eq!(promised_kind("design/label.png"), Some("image"));
+        assert_eq!(promised_kind("a.PDF"), Some("pdf"));
+        for n in ["a.svg", "a.html", "a.htm", "a.txt", "a.md", "a.csv", "a.json"] {
+            assert_eq!(promised_kind(n), None, "{}", n);
+        }
+        assert_eq!(sniff(b"\x89PNG\r\n\x1a\n0000"), (Some("image"), Some("png")));
+        assert_eq!(sniff(b"%PDF-1.4"), (Some("pdf"), Some("pdf")));
+        assert_eq!(sniff("[Simulación de archivo de imagen PNG]".as_bytes()), (None, None));
+    }
+
+    #[test]
+    fn a_page_names_the_files_it_loads() {
+        assert_eq!(page_refs(r#"<img src = "img/A.png"><link href='s.css'><a data-x="1">"#), vec!["img/A.png".to_string(), "s.css".to_string()]);
+        assert!(page_refs(r#"<img src="file:///C:/x.png"><img src="//host/x"><img src="../x"><img src="/etc/x">"#).is_empty());
+        assert_eq!(percent_decode("a%20b.png"), "a b.png");
+    }
+
+    #[tokio::test]
+    async fn writing_text_under_a_media_name_is_refused() {
+        let dir = std::env::temp_dir().join(format!("neo-nofingir-{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        let roots = vec![HandRoot { path: dir.clone(), write: true }];
+        let w = exec_call(&roots, &call("fs.write", json!({"path": "m.png", "content": "[Simulación de imagen]"}))).await;
+        assert_eq!(w["ok"], json!(false));
+        let ok = exec_call(&roots, &call("fs.write", json!({"path": "m.svg", "content": "<svg/>"}))).await;
+        assert_eq!(ok["ok"], json!(true));
+        let mv = exec_call(&roots, &call("fs.move", json!({"from": "m.svg", "to": "m.png"}))).await;
+        assert_eq!(mv["ok"], json!(false));
+        let i = exec_call(&roots, &call("fs.inspect", json!({"path": "m.svg"}))).await;
+        assert_eq!(i["text"], json!(true));
+        for out in ["m.png|m.pdf", "m.png, m.pdf", "m.PNG;m.pdf"] {
+            let two = exec_call(&roots, &call("render.page", json!({"html": "m.svg", "out": out}))).await;
+            assert!(two["error"].as_str().unwrap_or("").contains("ONE file"), "{}", two);
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn render_server_serves_only_its_folder() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let base = std::env::temp_dir().join(format!("neo-serve-{}", std::process::id()));
+        let dir = base.join("page");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(base.join("secreto.txt"), "SECRETO").unwrap();
+        fs::write(dir.join("a.html"), "<p>hola</p>").unwrap();
+        let (port, task) = serve_folder(dir.clone()).await.unwrap();
+        async fn ask(port: u16, raw: String) -> String {
+            let mut s = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+            s.write_all(raw.as_bytes()).await.unwrap();
+            let mut out = String::new();
+            let _ = s.read_to_string(&mut out).await;
+            out
+        }
+        let get = |t: &str| format!("GET {} HTTP/1.1\r\nHost: x\r\n\r\n", t);
+        assert!(ask(port, get("/a.html")).await.starts_with("HTTP/1.1 200"));
+        let abs = format!("/{}", base.join("secreto.txt").display());
+        for t in ["/../secreto.txt", "/%2e%2e/secreto.txt", "/..%5csecreto.txt", "/%2E%2E%2Fsecreto.txt", "/a.html/../../secreto.txt",
+                  abs.as_str(), "/C:/Windows/win.ini", "/%43:%5cWindows%5cwin.ini", "/\\\\?\\C:\\Windows\\win.ini", "//./C:/Windows/win.ini"] {
+            let r = ask(port, get(t)).await;
+            assert!(r.starts_with("HTTP/1.1 404") && !r.contains("SECRETO") && !r.contains("[fonts]"), "{} -> {}", t, &r[..r.len().min(80)]);
+        }
+        assert!(ask(port, "POST /a.html HTTP/1.1\r\n\r\n".into()).await.starts_with("HTTP/1.1 404"));
+        task.abort();
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    /// Live check (needs Edge or Chrome): `NEO_RENDER_ROOT=<folder with page.html> cargo test -- --ignored render_page_live`.
+    #[tokio::test]
+    #[ignore]
+    async fn render_page_live() {
+        let root = PathBuf::from(std::env::var("NEO_RENDER_ROOT").expect("NEO_RENDER_ROOT"));
+        let roots = vec![HandRoot { path: root, write: true }];
+        let out = std::env::var("NEO_RENDER_OUT").unwrap_or_else(|_| "salida.png".into());
+        let r = exec_call(&roots, &call("render.page", json!({"html": "page.html", "out": out, "width": 1000, "height": 700, "overwrite": true}))).await;
+        println!("RENDER_RESULT {}", r);
+        assert_eq!(r["ok"], json!(true));
+    }
+
     use super::*;
 
     fn tmp(name: &str) -> PathBuf {

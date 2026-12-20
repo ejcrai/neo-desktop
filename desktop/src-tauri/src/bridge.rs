@@ -1,4 +1,4 @@
-// v10.9.0 · Vía 2 (Eduardo, 11-dic-2026): the optional bridge with an app the person already has open (Claude Desktop, ChatGPT/Codex
+// v10.9.0 · Vía 2 (owner, 11-dic-2026): the optional bridge with an app the person already has open (Claude Desktop, ChatGPT/Codex
 // Desktop). It is OFF by default and the page warns before it is turned on. Vía 1 (CLIs, the bundled binaries, Ollama / LM Studio,
 // own accounts) stays the main path.
 //

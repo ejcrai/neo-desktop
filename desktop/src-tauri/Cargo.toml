@@ -1,8 +1,7 @@
 [package]
 name = "neo-desktop"
-version = "10.9.6"
+version = "10.9.7"
 description = "NEO Desktop — Arnés Local & Cloud (Tauri v2)"
-authors = ["Eduardo Castellano"]
 edition = "2021"
 
 [lib]

@@ -3163,7 +3163,7 @@ const OFFICIAL_CLI_SPECS: &[OfficialCliSpec] = &[
         macos_paths: &["/opt/homebrew/bin/gemini", "/usr/local/bin/gemini"],
         linux_paths: &["/usr/local/bin/gemini", "/usr/bin/gemini"],
     },
-    // 10.9.6 (Eduardo, 18-dic) · Antigravity's own command line, «agy»: it reads the request on standard input and works in the folder
+    // 10.9.6 (owner, 18-dic) · Antigravity's own command line, «agy»: it reads the request on standard input and works in the folder
     // with the person's Google session. The Antigravity app itself (Antigravity.exe) is only «open the folder in».
     OfficialCliSpec {
         id: "antigravity",
@@ -3303,7 +3303,7 @@ pub fn find_bundled_cli(id: &str) -> Option<PathBuf> {
 }
 
 fn find_official_cli_binary_raw(spec: &OfficialCliSpec) -> Option<PathBuf> {
-    // 10.9.6 (Eduardo, 18-dic): the Claude Code that the Claude app brings comes first, like Codex inside the ChatGPT app; a separate CLI
+    // 10.9.6 (owner, 18-dic): the Claude Code that the Claude app brings comes first, like Codex inside the ChatGPT app; a separate CLI
     // only when the app is not there.
     if spec.id == "claude" {
         if let Some(hit) = find_bundled_cli("claude") {

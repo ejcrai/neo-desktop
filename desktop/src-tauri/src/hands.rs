@@ -1256,7 +1256,7 @@ async fn render_page(roots: &[HandRoot], a: &Value, run_id: Option<String>) -> V
     let cwd = std::env::temp_dir();
     let started = Instant::now();
     let ran = run_process(crate::build_tokio_process_command(&exe, &args), &cwd, 90, run_id).await;      // at most 90 s
-    // 18-dic (honey test on PC Eiza): Edge's launcher can hand the render to another process of the same empty profile and return at once
+    // 18-dic (honey test on a second PC): Edge's launcher can hand the render to another process of the same empty profile and return at once
     // with 0 (an update waiting): the file comes a moment later. Only then, wait for it with NEO's page server still up, inside the same
     // 90 s, until its size holds. A cancel, a time-out or a failed launch stop at once.
     let handed_off = ran.get("ended").and_then(|e| e.as_str()) == Some("exited") && ran.get("exit_code").and_then(|c| c.as_i64()) == Some(0);

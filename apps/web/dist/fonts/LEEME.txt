@@ -1,0 +1,5 @@
+Fuentes de NEO servidas desde la propia landing (c3-landings L3, OK de Eduardo 21-dic-2026 «Sí, bájalas»).
+Inter, Inter Tight, Instrument Serif y JetBrains Mono, de Google Fonts (fonts.gstatic.com), solo el subconjunto latino (español e inglés).
+Licencia: SIL Open Font License 1.1; el texto de cada familia, con su aviso de copyright, va al lado (OFL-*.txt).
+css_*.css (solo en herramientas/comun/fuentes_google): la hoja que Google Fonts dio para cada dirección que usaban las páginas, guardada
+tal cual; aplicar_l3_local.py toma de ella los bloques latinos y apunta sus src a estos archivos.

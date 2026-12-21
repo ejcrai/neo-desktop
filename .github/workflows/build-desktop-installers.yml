@@ -45,6 +45,20 @@ jobs:
         with:
           workspaces: "desktop/src-tauri -> target"
 
+      # 10.9.8 (F17): agent-browser 0.45.1 (Vercel, Apache-2.0) goes beside NEO.exe on Windows (tauri.windows.conf.json lists it as a
+      # resource). Pinned version and SHA-256: the build stops if the published binary is not the one tested on PC Eiza.
+      - name: agent-browser for the Windows installer (pinned 0.45.1)
+        if: matrix.platform == 'windows-latest'
+        shell: pwsh
+        run: |
+          $t = $env:RUNNER_TEMP
+          npm pack "@agent-browser/cli-win32-x64-msvc@0.45.1" --pack-destination $t
+          tar -xzf "$t/agent-browser-cli-win32-x64-msvc-0.45.1.tgz" -C $t
+          $h = (Get-FileHash "$t/package/bin/agent-browser.exe" -Algorithm SHA256).Hash.ToLower()
+          if ($h -ne "a90d64f8b010b0fcba570b4835ccbf8e5b6ca3b0ac9bc325ecb03fa96b19fa29") { throw "agent-browser.exe SHA-256 $h is not the tested one" }
+          New-Item -ItemType Directory -Force desktop/src-tauri/bin | Out-Null
+          Copy-Item "$t/package/bin/agent-browser.exe" desktop/src-tauri/bin/agent-browser.exe
+
       - name: Build and publish NEO Desktop (installers + latest.json)
         uses: tauri-apps/tauri-action@v0
         env:

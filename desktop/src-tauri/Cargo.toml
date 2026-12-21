@@ -1,6 +1,6 @@
 [package]
 name = "neo-desktop"
-version = "10.9.7"
+version = "10.9.8"
 description = "NEO Desktop — Arnés Local & Cloud (Tauri v2)"
 edition = "2021"
 
@@ -23,9 +23,25 @@ keyring = { version = "3", features = ["apple-native", "windows-native", "sync-s
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1", features = ["full"] }
+# F14 (20-dic): a small copy of a picture of the project (fs.look) for the Black Box and the verifier; no codec beyond these four
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
+base64 = "0.22"
+
+# F34 (20-dic): the local executor of computer use in My PC (screen, mouse and keyboard) on Windows
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Graphics_Dwm", "Win32_Graphics_Gdi", "Win32_System_LibraryLoader", "Win32_System_Threading", "Win32_UI_HiDpi", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_WindowsAndMessaging"] }
+# F34: reading the controls of the window in front (UI Automation, COM); the same windows crate Tauri already brings
+windows = { version = "0.62", features = ["Win32_Foundation", "Win32_System_Com", "Win32_UI_Accessibility", "Win32_UI_WindowsAndMessaging"] }
+# 21-dic: NEO Browser filters every request of a tab (iframes, images, fetch, WebSocket) to public addresses; the same crate Tauri uses
+webview2-com = "0.39"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream"] }
 
 [target.'cfg(not(target_os = "linux"))'.dependencies]
 reqwest = { version = "0.12", default-features = false, features = ["json", "native-tls", "stream"] }
+
+# 21-dic: only the live test of NEO Browser's network filter (examples/filtro_red.rs); the same versions Tauri already uses
+[target.'cfg(windows)'.dev-dependencies]
+wry = "0.57"
+tao = "0.37"

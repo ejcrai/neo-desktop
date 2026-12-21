@@ -7,8 +7,12 @@
 //! 3. Detects and invokes local compute (`Ollama` :11434, `LM Studio` :1234, `ComfyUI` :8188) and scoped user workspace folders.
 //! 4. Native System Tray (`tray-icon`) and Single Instance (`tauri-plugin-single-instance`), zero background zombie processes on exit.
 
-mod browser;
+pub mod browser;
 mod hands;       // bloque 11 · las manos locales del bucle «cerebro en servidor ↔ manos en Rust»
+pub mod pc_guard;   // F34 · the person's own mouse or keyboard stops NEO at once
+pub mod pc_uia;     // F34 · the controls of the window in front, by name (UI Automation)
+pub mod pc_overlay; // F34 · el puntero de NEO y el aviso mientras usa la PC (no sale en las capturas)
+pub mod pc;      // F34 · computer use en Mi PC: el ejecutor local del idioma de acciones
 mod apps_window;   // Ola 2 · App NEO en su ventana dedicada
 mod bridge;        // v10.9.0 · Vía 2: puente opcional con una app abierta (apagado por defecto)
 
@@ -197,6 +201,9 @@ pub struct LocalStepRequest {
     pub max_tokens: Option<u32>,
     pub reasoning_effort: Option<String>,
     pub candidates: Option<Vec<String>>,
+    /// F14 · small JPEG copies (base64) of the pictures the model must look at; today only Ollama takes them here
+    #[serde(default)]
+    pub images: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -2013,7 +2020,9 @@ async fn probe_local_compute(app: AppHandle, state: State<'_, DesktopState>) -> 
             "ffmpeg": ffmpeg_res.0,
         },
         "detected_tools": detected_tools,
-        "render": { "ready": find_local_browser().is_some() },      // 17-dic: render.page can turn the folder's HTML/SVG into PNG or PDF
+        "render": { "ready": find_local_browser().is_some() },
+        "agent_browser": { "ready": cfg!(windows) && crate::hands::find_agent_browser().is_some() },
+        "pc": { "ready": cfg!(windows) },                                     // F34: NEO's computer-use executor (pc.do)   // F17: the agents can drive the project's NEO Browser tab      // 17-dic: render.page can turn the folder's HTML/SVG into PNG or PDF
         "installed_tools": installed_tools_json,
         "workspace_dir": ws_dir,
     }))
@@ -2495,6 +2504,36 @@ fn ollama_num_ctx(system: &str, prompt: &str, max_tokens: u32) -> Result<usize, 
     Ok(ctx)
 }
 
+/// F34 · the computer-use turn the server built for this computer's Ollama: only 127.0.0.1:11434, only /api/chat, never streamed.
+/// Returns the model's message (its tool calls and text); the server reads it as that turn.
+#[tauri::command]
+async fn ollama_cu_turn(body: Value) -> Result<Value, String> {
+    let mut body = body;
+    if !body.is_object() || body.get("model").and_then(|m| m.as_str()).unwrap_or("").is_empty() {
+        return Err("the turn has no model".into());
+    }
+    body["stream"] = json!(false);
+    ACTIVE_LOCAL_TASKS.fetch_add(1, Ordering::SeqCst);
+    let res = async {
+        let client = reqwest::Client::builder().timeout(Duration::from_secs(300)).build().map_err(|e| e.to_string())?;
+        let resp = client
+            .post("http://127.0.0.1:11434/api/chat")
+            .json(&body)
+            .send()
+            .await
+            .map_err(|e| format!("Ollama connection error: {}", e))?;
+        let status = resp.status();
+        let out: Value = resp.json().await.map_err(|e| e.to_string())?;
+        if !status.is_success() {
+            return Err(format!("Ollama HTTP {}: {}", status, out.get("error").cloned().unwrap_or(Value::Null)));
+        }
+        Ok(out.get("message").cloned().unwrap_or_else(|| json!({})))
+    }
+    .await;
+    ACTIVE_LOCAL_TASKS.fetch_sub(1, Ordering::SeqCst);
+    res
+}
+
 #[tauri::command]
 async fn execute_local_model_step(req: LocalStepRequest) -> Result<Value, String> {
     ACTIVE_LOCAL_TASKS.fetch_add(1, Ordering::SeqCst);
@@ -2524,20 +2563,31 @@ async fn execute_local_model_step_inner(req: LocalStepRequest) -> Result<Value, 
             req.model.trim().to_string()
         };
         let num_ctx = ollama_num_ctx(&req.system, &req.prompt, max_tok)?;
-        let resp = client
-            .post("http://127.0.0.1:11434/api/chat")
-            .json(&json!({
-                "model": model,
-                "stream": false,
-                "options": { "num_ctx": num_ctx },
-                "messages": [
-                    { "role": "system", "content": req.system },
-                    { "role": "user", "content": req.prompt }
-                ]
-            }))
-            .send()
-            .await
-            .map_err(|e| format!("Ollama connection error: {}", e))?;
+        // F14: the pictures go in the message; a model that cannot see refuses them, and the turn is asked again without them
+        let mut images_sent = !req.images.is_empty();
+        let ask = |with_images: bool| {
+            let mut user = json!({ "role": "user", "content": req.prompt });
+            if with_images {
+                user["images"] = json!(req.images);
+            }
+            client
+                .post("http://127.0.0.1:11434/api/chat")
+                .json(&json!({
+                    "model": model,
+                    "stream": false,
+                    "options": { "num_ctx": num_ctx },
+                    "messages": [
+                        { "role": "system", "content": req.system },
+                        user
+                    ]
+                }))
+                .send()
+        };
+        let mut resp = ask(images_sent).await.map_err(|e| format!("Ollama connection error: {}", e))?;
+        if images_sent && !resp.status().is_success() {
+            images_sent = false;
+            resp = ask(false).await.map_err(|e| format!("Ollama connection error: {}", e))?;
+        }
         let status = resp.status();
         let body: Value = resp.json().await.map_err(|e| e.to_string())?;
         if !status.is_success() {
@@ -2554,6 +2604,7 @@ async fn execute_local_model_step_inner(req: LocalStepRequest) -> Result<Value, 
             "text": text,
             "provider": "ollama",
             "model": model,
+            "images_sent": images_sent,
         }));
     }
 
@@ -3511,7 +3562,7 @@ async fn run_official_cli_bridge(
         .find(|s| s.id == bridge_id)
         .ok_or_else(|| format!("Unsupported official CLI bridge: {}", bridge_id))?;
 
-    let args = build_official_cli_args(&bridge_id, &prompt)?;
+    let mut args = build_official_cli_args(&bridge_id, &prompt)?;
 
     let Some(bin_path) = find_official_cli_binary(spec) else {
         return Ok(OfficialCliRunResult {
@@ -3523,6 +3574,8 @@ async fn run_official_cli_bridge(
             cloud_credits_charged: 0,
         });
     };
+
+    args.extend(crate::hands::trust_args(&bridge_id, &bin_path).await);
 
     let cwd_dir: Option<PathBuf> = if let Some(ref c) = cwd {
         let trimmed = c.trim();
@@ -4621,12 +4674,15 @@ pub fn run() {
             hands::hands_exec,
             hands::hands_cancel,
             hands::hands_model,
+            hands::cli_cu_turn,
             hands::hands_pick_folder,
             hands::hands_roots,
             desktop_set_busy,
             hands::set_local_pc_access,
             browser::app_profile,
             apps_window::app_window_open,
+            apps_window::app_window_refresh,
+            ollama_cu_turn,
             browser::browser_tab_open,
             browser::browser_tab_bounds,
             browser::browser_tabs_visible,

@@ -1,0 +1,8 @@
+{
+  "bundle": {
+    "resources": {
+      "bin/agent-browser.exe": "agent-browser.exe",
+      "licenses/agent-browser-LICENSE.txt": "agent-browser-LICENSE.txt"
+    }
+  }
+}

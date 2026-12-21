@@ -11,9 +11,7 @@ fn safe_id(id: &str) -> Result<String, String> {
     Ok(id.to_string())
 }
 
-#[tauri::command]
-pub async fn app_window_open(app: AppHandle, app_id: String, title: String, html: String) -> Result<String, String> {
-    let id = safe_id(&app_id)?;
+fn write_shell(app: &AppHandle, id: &str, html: &str) -> Result<std::path::PathBuf, String> {
     if html.len() > 5 * 1024 * 1024 {
         return Err("La App es demasiado grande para abrirla en su ventana".into());
     }
@@ -31,6 +29,25 @@ pub async fn app_window_open(app: AppHandle, app_id: String, title: String, html
         csp, esc
     );
     std::fs::write(&file, shell.as_bytes()).map_err(|e| e.to_string())?;
+    Ok(file)
+}
+
+/// F18 · a panel (or an App) already open in its own window takes its new page: the file is written again and the window reloads it.
+/// Without that window open, nothing is opened (returns false).
+#[tauri::command]
+pub async fn app_window_refresh(app: AppHandle, app_id: String, html: String) -> Result<bool, String> {
+    let id = safe_id(&app_id)?;
+    let label = format!("app-{}", id);
+    let Some(w) = app.get_webview_window(&label) else { return Ok(false) };
+    write_shell(&app, &id, &html)?;
+    w.eval("location.reload()").map_err(|e| e.to_string())?;
+    Ok(true)
+}
+
+#[tauri::command]
+pub async fn app_window_open(app: AppHandle, app_id: String, title: String, html: String) -> Result<String, String> {
+    let id = safe_id(&app_id)?;
+    let file = write_shell(&app, &id, &html)?;
     let url = Url::from_file_path(&file).map_err(|_| "Ruta no válida".to_string())?;
     let label = format!("app-{}", id);
     if let Some(w) = app.get_webview_window(&label) {

@@ -50,8 +50,12 @@ pub async fn app_window_open(app: AppHandle, app_id: String, title: String, html
     let file = write_shell(&app, &id, &html)?;
     let url = Url::from_file_path(&file).map_err(|_| "Ruta no válida".to_string())?;
     let label = format!("app-{}", id);
-    if let Some(w) = app.get_webview_window(&label) {
-        let _ = w.close();
+    if let Some(w) = app.get_webview_window(&label) {          // already open: what it is now, in front (closing it to open it again lost it)
+        w.eval("location.reload()").map_err(|e| e.to_string())?;
+        let _ = w.unminimize();
+        let _ = w.show();
+        w.set_focus().map_err(|e| e.to_string())?;
+        return Ok(label);
     }
     let own = url.clone();
     let title: String = title.chars().take(120).collect();
@@ -59,6 +63,29 @@ pub async fn app_window_open(app: AppHandle, app_id: String, title: String, html
         .title(if title.is_empty() { "App NEO".to_string() } else { title })
         .inner_size(1100.0, 760.0)
         .on_navigation(move |next| next.scheme() == "file" && next.path() == own.path())
+        .build()
+        .map_err(|e| e.to_string())?;
+    Ok(label)
+}
+
+/// 25-dic · an app the person made generates with NEO, so its window is NEO's own page with only the app in it (the same session; the app
+/// itself stays in its isolated frame). The window goes nowhere else, and it is not in the capabilities.
+#[tauri::command]
+pub async fn app_window_alone(app: AppHandle, app_id: String, title: String) -> Result<String, String> {
+    let id = safe_id(&app_id)?;
+    let label = format!("alone-{}", id);
+    if let Some(w) = app.get_webview_window(&label) {
+        let _ = w.unminimize();
+        let _ = w.show();
+        w.set_focus().map_err(|e| e.to_string())?;
+        return Ok(label);
+    }
+    let home = app.get_webview_window("main").and_then(|w| w.url().ok()).ok_or_else(|| "Abre NEO primero".to_string())?;
+    let title: String = title.chars().take(120).collect();
+    WebviewWindowBuilder::new(&app, &label, WebviewUrl::App(format!("app/studio?tab=apps&open_app={}&alone=1", id).into()))
+        .title(if title.is_empty() { "App NEO".to_string() } else { title })
+        .inner_size(1100.0, 760.0)
+        .on_navigation(move |next| (next.scheme(), next.host_str(), next.port()) == (home.scheme(), home.host_str(), home.port()) || next.scheme() == "about" || next.scheme() == "blob")
         .build()
         .map_err(|e| e.to_string())?;
     Ok(label)

@@ -1,6 +1,6 @@
 [package]
 name = "neo-mobile"
-version = "10.9.8"
+version = "10.9.9"
 description = "NEO Mando de Bolsillo — Mobile Companion (Tauri v2)"
 edition = "2021"
 

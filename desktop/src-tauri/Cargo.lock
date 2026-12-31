@@ -2454,7 +2454,7 @@ dependencies = [
 
 [[package]]
 name = "neo-desktop"
-version = "10.9.8"
+version = "10.9.9"
 dependencies = [
  "base64 0.22.1",
  "image",
@@ -2462,6 +2462,7 @@ dependencies = [
  "reqwest 0.12.28",
  "serde",
  "serde_json",
+ "tao",
  "tauri",
  "tauri-build",
  "tauri-plugin-dialog",
@@ -2471,8 +2472,10 @@ dependencies = [
  "tauri-plugin-single-instance",
  "tauri-plugin-updater",
  "tokio",
+ "webview2-com",
  "windows",
  "windows-sys 0.61.2",
+ "wry",
 ]
 
 [[package]]

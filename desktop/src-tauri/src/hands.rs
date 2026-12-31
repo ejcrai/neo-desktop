@@ -19,9 +19,18 @@ use crate::{AuthorizedRoot, DesktopState, LocalPcPermissionState};
 
 pub const MAX_OUT_BYTES: usize = 32 * 1024;
 pub const MODEL_OUT_BYTES: usize = 768 * 1024;
+/// 30-dic: an answer told as a stream of events carries inside every picture the CLI opened. It is read whole: cut in the middle, those
+/// pictures were lost and NEO said nobody had looked at them.
+pub const STREAM_OUT_BYTES: usize = 256 * 1024 * 1024;
+
+fn model_out_room(extra: &[String]) -> usize {
+    if extra.iter().any(|a| a == "stream-json") { STREAM_OUT_BYTES } else { MODEL_OUT_BYTES }
+}
 pub const MAX_READ_BYTES: usize = 256 * 1024;
 pub const DEFAULT_TIMEOUT_S: u64 = 120;
 pub const MAX_TIMEOUT_S: u64 = 600;
+/// 31-dic · one answer of a model may be a whole page: at ten minutes it was cut with nothing kept, and what it had cost was lost. Commands keep their own limit
+pub const MODEL_TIMEOUT_S: u64 = 1800;
 pub const TRASH_DIR: &str = ".neo-papelera";
 pub const MASS_DELETE_LIMIT: usize = 20;
 const MAX_LIST_ENTRIES: usize = 1500;
@@ -51,6 +60,67 @@ pub struct HandCall {
     /// set by NEO's server when the call must be confirmed by the person (a path outside the folders, a CLI agent run)
     #[serde(default)]
     pub needs_confirm: Option<String>,
+    /// T-80: the server would have asked, but the person had already allowed it: it is not held inside the folder
+    #[serde(default)]
+    pub allowed: bool,
+    /// 30-dic: which job asks and since when it works (ms), so that one job does not write over what another one just saved
+    #[serde(default)]
+    pub job: Option<String>,
+    #[serde(default)]
+    pub since_ms: u64,
+}
+
+// ---------------------------------------------------------------- several jobs at the same time on the same files
+
+/// What each job last saw of a file, and who wrote it last from here. In memory: it is only about jobs that work at the same time.
+#[derive(Default)]
+struct Shared {
+    seen: HashMap<String, u64>,
+    last: Option<(String, u64, u64)>, // job, version, when (ms)
+}
+
+fn shared() -> std::sync::MutexGuard<'static, HashMap<String, Shared>> {
+    static FILES: OnceLock<Mutex<HashMap<String, Shared>>> = OnceLock::new();
+    FILES.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn version(bytes: &[u8]) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    bytes.hash(&mut h);
+    h.finish()
+}
+
+fn file_key(p: &Path) -> String {
+    let s = p.to_string_lossy().to_string();
+    if cfg!(windows) { s.to_lowercase() } else { s }
+}
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
+}
+
+/// Another job saved this file while this one was working and this one has not seen it: said once per version, never a block.
+fn unseen_change(files: &mut HashMap<String, Shared>, call: &HandCall, p: &Path, new: &[u8]) -> bool {
+    let (Some(job), Some(f)) = (call.job.as_deref(), files.get_mut(&file_key(p))) else { return false };
+    let Some((who, v, at)) = f.last.clone() else { return false };
+    if who == job || at < call.since_ms || f.seen.get(job) == Some(&v) || version(new) == v || !p.exists() {
+        return false;
+    }
+    f.seen.insert(job.to_string(), v);
+    true
+}
+
+/// `knows`: this job has the whole file as it is now (it read it or wrote it whole).
+fn note_file(files: &mut HashMap<String, Shared>, call: &HandCall, p: &Path, bytes: &[u8], wrote: bool, knows: bool) {
+    let Some(job) = call.job.as_deref() else { return };
+    let (f, v) = (files.entry(file_key(p)).or_default(), version(bytes));
+    if knows {
+        f.seen.insert(job.to_string(), v);
+    }
+    if wrote {
+        f.last = Some((job.to_string(), v, now_ms()));
+    }
 }
 
 // ---------------------------------------------------------------- roots and exclusions
@@ -243,6 +313,11 @@ pub fn resolve_in_roots(roots: &[HandRoot], raw: &str, want_write: bool) -> Resu
             roots[root_idx].path.join(p)
         }
     };
+    // a network place is not even looked at: asking for it already sends the person's Windows name
+    let net = |p: &Path| { let s = p.to_string_lossy().replace('/', "\\").to_lowercase(); s.starts_with("\\\\?\\unc") || s.starts_with("\\\\") && !s.starts_with("\\\\?\\") };
+    if net(&candidate) && !roots.iter().any(|r| net(&r.path)) {
+        return Err(format!("Outside the authorized folders: {}", raw));
+    }
     let canon = canonical_lenient(&lexical_normalize(&candidate));
     for (i, r) in roots.iter().enumerate() {
         let rc = root_canonical(r);
@@ -469,7 +544,7 @@ pub async fn run_process(cmd: tokio::process::Command, cwd: &Path, timeout_s: u6
 
 /// Same as run_process, with the output limit chosen by the caller (a CLI used as the model returns a whole turn).
 pub async fn run_process_limited(cmd: tokio::process::Command, cwd: &Path, timeout_s: u64, run_id: Option<String>, max_out: usize) -> Value {
-    run_process_io(cmd, cwd, timeout_s, run_id, max_out, None).await
+    run_process_io(cmd, cwd, timeout_s.min(MAX_TIMEOUT_S), run_id, max_out, None).await
 }
 
 /// The same, writing `input` to the process's standard input (a CLI's prompt goes this way: no command-line limit and no
@@ -517,7 +592,7 @@ pub async fn run_process_io(mut cmd: tokio::process::Command, cwd: &Path, timeou
         }
     }
     crate::ACTIVE_LOCAL_TASKS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-    let timeout = Duration::from_secs(timeout_s.clamp(1, MAX_TIMEOUT_S));
+    let timeout = Duration::from_secs(timeout_s.clamp(1, MODEL_TIMEOUT_S));
     let mut ended = "exited";
     let status = tokio::select! {
         st = child.wait() => st.ok(),
@@ -552,6 +627,126 @@ pub async fn run_process_io(mut cmd: tokio::process::Command, cwd: &Path, timeou
         v["error"] = json!("Stopped by the person");
     }
     v
+}
+
+/// T-80: where NEO writes down which folders it opened to its containers.
+static JAIL_DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
+/// `dir` of one place inside the folder. Windows does not let a container list with it, so NEO reads the names itself: no program runs.
+fn only_lists(roots: &[HandRoot], raw: &str, args: &[String], cwd: &Path) -> Option<Value> {
+    let mut words: Vec<String> = raw.split_whitespace().map(str::to_string).chain(args.iter().cloned()).collect();
+    if words.len() > 2 && matches!(words[0].to_lowercase().as_str(), "cmd" | "cmd.exe") && words[1].eq_ignore_ascii_case("/c") {
+        words.drain(..2);
+    }
+    if !words.first()?.eq_ignore_ascii_case("dir") {
+        return None;
+    }
+    let bare = words.iter().any(|w| w.eq_ignore_ascii_case("/b"));
+    let places: Vec<&String> = words[1..].iter().filter(|w| !w.eq_ignore_ascii_case("/b")).collect();
+    if places.len() > 1 || places.iter().any(|w| w.starts_with('/') || w.contains(|c: char| "&|<>^%()\n\r`;,=$\"*?".contains(c))) {
+        return None;
+    }
+    let at = resolve_in_roots(roots, &cwd.join(places.first().map(|p| p.as_str()).unwrap_or(".")).to_string_lossy(), false).ok()?.0;
+    let mut out: Vec<String> = std::fs::read_dir(&at).ok()?.flatten().map(|e| {
+        let name = e.file_name().to_string_lossy().to_string();
+        match e.metadata() { Ok(m) if !bare => format!("{:>14} {}", if m.is_dir() { "<DIR>".to_string() } else { m.len().to_string() }, name), _ => name }
+    }).collect();
+    out.sort();
+    let cut = out.len() > 2000;
+    out.truncate(2000);
+    Some(json!({ "ok": true, "exit_code": 0, "ended": "exited", "stdout": out.join("\n"), "stderr": "", "truncated": cut, "duration_ms": 0 }))
+}
+
+/// The program a command runs, if it is a file of the folder.
+fn program_file(roots: &[HandRoot], cwd: &Path, raw: &str, args: &[String]) -> Option<Vec<u8>> {
+    raw.split_whitespace().map(str::to_string).chain(args.iter().cloned()).filter_map(|a| resolve_in_roots(roots, &cwd.join(a.trim_matches('"')).to_string_lossy(), false).ok()).map(|x| x.0)
+        .find(|p| p.is_file() && p.extension().is_some()).and_then(|p| std::fs::read(p).ok())
+}
+
+/// Its text, for the person to read when NEO cannot hold it inside the folder: the start and the end, and how much is missing.
+fn program_text(roots: &[HandRoot], cwd: &Path, raw: &str, args: &[String]) -> String {
+    let Some(b) = program_file(roots, cwd, raw, args) else { return String::new() };
+    // 31-dic, seen in a real job: «pdfinfo poster.pdf» showed the insides of the PDF as if they were a program to read
+    if [&b"%PDF"[..], b"\x89PNG", b"\xff\xd8\xff", b"PK\x03\x04"].iter().any(|m| b.starts_with(m)) {
+        return String::new();
+    }
+    let c: Vec<char> = String::from_utf8_lossy(&b).chars().collect();
+    if c.len() <= 3000 {
+        return format!("\n{}", c.iter().collect::<String>());
+    }
+    format!("\n[+{} …]\n{}\n[…]\n{}", c.len() - 2800, c[..1400].iter().collect::<String>(), c[c.len() - 1400..].iter().collect::<String>())
+}
+
+/// What the program was when the person was asked: a yes is for that one, not for another written meanwhile.
+static ASKED: std::sync::Mutex<Vec<(String, u64)>> = std::sync::Mutex::new(Vec::new());
+fn digest(b: &Option<Vec<u8>>) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    b.hash(&mut h);
+    h.finish()
+}
+fn asked(cwd: &Path, full: &str, now: u64) {
+    if let Ok(mut a) = ASKED.lock() {
+        let key = format!("{}|{}", cwd.display(), full);
+        a.retain(|x| x.0 != key);
+        a.push((key, now));
+        if a.len() > 200 { a.remove(0); }
+    }
+}
+fn changed_since_asked(cwd: &Path, full: &str, now: u64) -> bool {
+    let key = format!("{}|{}", cwd.display(), full);
+    let Ok(mut a) = ASKED.lock() else { return false };
+    let Some(i) = a.iter().position(|x| x.0 == key) else { return false };
+    a.remove(i).1 != now
+}
+
+/// T-80: nobody was asked about this command, so Windows holds it inside the folder. If it cannot be held, or it needs to leave, the person is asked.
+async fn contained(roots: &[HandRoot], cmd: tokio::process::Command, raw: &str, args: &[String], cwd: &Path, timeout: u64, run_id: Option<String>) -> Value {
+    let full = format!("{} {}", raw, args.join(" ")).trim().to_string();
+    let ask = |why: &str, more: String| {
+        asked(cwd, &full, digest(&program_file(roots, cwd, raw, args)));
+        json!({ "ok": false, "requires_confirmation": true, "reason": format!("{}: {}{}", why, full, more), "command": full })
+    };
+    let cannot = || ask("NEO cannot keep this program inside your folder", program_text(roots, cwd, raw, args));
+    let std_cmd = cmd.as_std();
+    let argv: Vec<String> = std::iter::once(std_cmd.get_program()).chain(std_cmd.get_args()).map(|x| x.to_string_lossy().to_string()).collect();
+    let folders: Vec<(PathBuf, bool)> = roots.iter().map(|r| (plain_path(&root_canonical(r)), r.write)).collect();
+    let (at, Some(dir)) = (plain_path(cwd), JAIL_DIR.get().cloned()) else { return cannot() };
+    let order = match tokio::task::spawn_blocking(move || crate::jail::prepare(&folders, argv, &at, &dir)).await {
+        Ok(Ok(o)) => o,
+        _ => return cannot(),
+    };
+    let (Some(exe), Ok(text)) = (jail_exe(), serde_json::to_string(&order)) else { return cannot() };
+    let v = run_process(crate::build_tokio_process_command(&exe, &[crate::jail::FLAG.to_string(), text]), cwd, timeout, run_id).await;
+    if v["exit_code"] == json!(crate::jail::CANNOT) {
+        return cannot();
+    }
+    if v["ok"] == json!(false) && v["ended"] == json!("exited") {
+        match crate::jail::met_the_wall(&format!("{}\n{}", v["stderr"].as_str().unwrap_or(""), v["stdout"].as_str().unwrap_or(""))) {
+            Some("net") => return ask("This program needs the internet", program_text(roots, cwd, raw, args)),
+            Some(_) => { if let Some(d) = JAIL_DIR.get() { crate::jail::doubt(d, &roots.iter().map(|r| plain_path(&root_canonical(r))).collect::<Vec<_>>()); } return ask("This program needs something outside your folder", program_text(roots, cwd, raw, args)) }
+            None => {}
+        }
+    }
+    let first = Path::new(raw.split_whitespace().next().unwrap_or("")).file_stem().map(|s| s.to_string_lossy().to_lowercase()).unwrap_or_default();
+    if v["ok"] == json!(false) && v["ended"] != json!("cancelled") && (first == "node" || first == "py" || first.starts_with("python")) && crate::jail::opens_a_browser(&format!("{}{}", full, program_text(roots, cwd, raw, args))) {
+        return ask("This program opens a browser, which cannot work inside your folder", program_text(roots, cwd, raw, args));
+    }
+    v
+}
+
+fn jail_exe() -> Option<PathBuf> {
+    #[cfg(test)]
+    if let Ok(p) = std::env::var("NEO_JAIL_EXE") {
+        return Some(PathBuf::from(p));
+    }
+    std::env::current_exe().ok()
+}
+
+/// 29-dic · on Windows a Python program that prints an emoji to NEO dies (the old alphabet, cp1252), and the accents it prints arrive broken: NEO reads
+/// UTF-8. It is only how it prints, never how it opens files; what the person set for themself stays.
+pub fn python_speaks_utf8() -> Option<(&'static str, &'static str)> {
+    std::env::var_os("PYTHONIOENCODING").is_none().then_some(("PYTHONIOENCODING", "utf-8"))
 }
 
 fn shell_command(raw: &str, args: &[String]) -> tokio::process::Command {
@@ -668,7 +863,11 @@ pub fn look_image(p: &Path, max: u32) -> Result<(Vec<u8>, u32, u32, u32, u32), S
         .decode().map_err(|e| format!("It is not a picture NEO can open: {}", e))?;
     let (ow, oh) = (img.width(), img.height());
     let small = if ow.max(oh) > max { img.thumbnail(max, max) } else { img };
-    let rgb = small.to_rgb8();
+    let rgb = if small.color().has_alpha() {                  // a JPEG has no transparency: what is see-through is seen on white, never on black
+        let mut base = image::RgbaImage::from_pixel(small.width(), small.height(), image::Rgba([255, 255, 255, 255]));
+        image::imageops::overlay(&mut base, &small.to_rgba8(), 0, 0);
+        image::DynamicImage::ImageRgba8(base).to_rgb8()
+    } else { small.to_rgb8() };
     let mut out = std::io::Cursor::new(Vec::new());
     image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 82).encode_image(&rgb).map_err(|e| e.to_string())?;
     Ok((out.into_inner(), rgb.width(), rgb.height(), ow, oh))
@@ -694,33 +893,239 @@ pub async fn cli_as_model_run(bridge: &str, model: &str, system: &str, prompt: &
     cli_as_model_run_with(bridge, model, system, prompt, cwd, run_id, Vec::new()).await
 }
 
+/// 29-dic · a person may have NEO's own skill in their Codex and a note that loads it on every turn (`~/.codex/AGENTS.md`): inside the app it was a
+/// second NEO on top of this one, and doubled what a turn reads. Antigravity finds the same skill and opens it too. Only said in the order: the person's files and their other skills stay as they are.
+const INSIDE_NEO: &str = "You are already working inside the NEO app, and this message carries every rule of NEO you need. Do not open or load the personal «neo» skills of this computer (neo, neo-solo-local, neo-r10): they are for working outside the app. Every other skill, tool and instruction of the person stays as it is.";
+
+/// What a CLI is given to read: the system and the order, and for Codex and Antigravity that it is already inside NEO. Empty when there is nothing to ask.
+fn cli_order(bridge: &str, system: &str, prompt: &str) -> String {
+    let full = format!("{}\n\n{}", system.trim(), prompt.trim());
+    if matches!(bridge, "codex" | "antigravity") && !full.trim().is_empty() { format!("{INSIDE_NEO}\n\n{full}") } else { full }
+}
+
 /// The same, with arguments of the turn (F14: Codex's «--image» for each picture the verifier must look at).
 pub async fn cli_as_model_run_with(bridge: &str, model: &str, system: &str, prompt: &str, cwd: Option<PathBuf>, run_id: Option<String>,
                                    extra: Vec<String>) -> Result<String, String> {
     let bin = find_cli(bridge).ok_or_else(|| format!("The {} CLI is not installed on this computer", bridge))?;
-    let full = format!("{}\n\n{}", system.trim(), prompt.trim());
+    let full = cli_order(bridge, system, prompt);
     if full.trim().is_empty() {
         return Err("The prompt for the CLI is empty".to_string());
     }
     let mut args = cli_args_stdin(bridge, false)?;
     let at = if bridge == "codex" { 1 } else { 0 };             // codex exec --model X …; claude and gemini take it first
     args.splice(at..at, cli_model_args(model));
+    let dir = cwd.filter(|p| p.is_dir()).or_else(home_dir).unwrap_or_else(std::env::temp_dir);
     args.extend(trust_args(bridge, &bin).await);
+    let room = model_out_room(&extra);
     if !extra.is_empty() {
         let at = if bridge == "codex" { 1 } else { 0 };
         args.splice(at..at, extra);
     }
     let cmd = crate::build_tokio_process_command(&bin, &args);
-    let dir = cwd.filter(|p| p.is_dir()).or_else(home_dir).unwrap_or_else(std::env::temp_dir);
-    let res = run_process_io(cmd, &dir, MAX_TIMEOUT_S, run_id, MODEL_OUT_BYTES, Some(full)).await;
+    let res = run_process_io(cmd, &dir, MODEL_TIMEOUT_S, run_id, room, Some(full)).await;
     if res.get("ended").and_then(|v| v.as_str()) == Some("cancelled") {
         return Err("cancelled".to_string());
     }
     if res.get("ok").and_then(|v| v.as_bool()) == Some(true) {
         Ok(res.get("stdout").and_then(|v| v.as_str()).unwrap_or("").trim().to_string())
     } else {
+        let mut res = res;
+        // an answer in JSON carries its reason in «result»: that is what the person and the retries must read, not the JSON
+        if let Some(v) = res.get("stdout").and_then(|v| v.as_str()).and_then(claude_result) {
+            res["stdout"] = v.get("result").cloned().unwrap_or_else(|| json!(""));
+        }
         Err(format!("{} CLI failed: {}", bridge, cli_failure_text(&res)))
     }
+}
+
+/// T-84 · what Claude is told when the connectors of the person's account are open to it: they are an extra, NEO's own comes first.
+const NEO_FIRST: &str = "\n\nNEO's own tools, browser and connections come first. The connectors of the person's Claude account are an extra: use one only when NEO has nothing of its own for what the job needs, and send, publish, create or delete with it only when the person's request asks for that.";
+
+/// T-84 · the name Claude gives a connector of the account in its permissions: «Google Drive» is «mcp__claude_ai_Google_Drive».
+fn connector_rule(name: &str) -> Option<String> {
+    if let Some(local) = name.strip_prefix(OWN) {
+        let n: String = local.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' }).collect();
+        return (!n.is_empty()).then(|| format!("mcp__{n}"));
+    }
+    let own: Vec<&str> = name.split(|c: char| !(c.is_ascii_alphanumeric() || c == '-')).filter(|w| !w.is_empty()).collect();
+    (!own.is_empty()).then(|| format!("mcp__claude_ai_{}", own.join("_")))
+}
+
+/// The programs the person added to their own Claude on this computer («user» scope, such as CapCut), out of the same answer.
+fn own_servers(answer: &Value) -> Vec<(String, String)> {
+    let one = |s: &Value| -> Option<(String, String)> {
+        let name = s.get("name")?.as_str()?;
+        if s.get("scope")?.as_str()? != "user" || name.starts_with("claude.ai ") { return None; }
+        Some((format!("{OWN}{name}"), s.get("status")?.as_str()?.to_string()))
+    };
+    answer.pointer("/response/response/mcpServers").and_then(|x| x.as_array()).map(|l| l.iter().filter_map(one).collect()).unwrap_or_default()
+}
+
+/// Marks, inside the list, a program added on this computer instead of a connector of the account.
+const OWN: &str = "local:";
+
+/// The connectors of the person's Claude account, out of Claude's own answer: (name, state).
+fn account_connectors(answer: &Value) -> Vec<(String, String)> {
+    let one = |s: &Value| -> Option<(String, String)> {
+        Some((s.get("name")?.as_str()?.strip_prefix("claude.ai ")?.to_string(), s.get("status")?.as_str()?.to_string()))
+    };
+    answer.pointer("/response/response/mcpServers").and_then(|x| x.as_array()).map(|l| l.iter().filter_map(one).collect()).unwrap_or_default()
+}
+
+/// The rules that let Claude use the ones connected now.
+fn connected_rules(list: &[(String, String)]) -> Vec<String> {
+    list.iter().filter(|(_, st)| st == "connected").filter_map(|(n, _)| connector_rule(n)).collect()
+}
+
+/// The skills the person has in their Claude (their own, and those of their plugins) and its agents, out of Claude's first answer: names only.
+/// Claude's own commands («compact», «clear»…) carry no source and are left out.
+fn claude_extras(answer: &Value) -> (Vec<String>, Vec<String>) {
+    let list = |key: &str| answer.pointer(&format!("/response/response/{key}")).and_then(|x| x.as_array()).cloned().unwrap_or_default();
+    let name = |x: &Value| x.get("name").and_then(|n| n.as_str()).map(str::to_string);
+    (list("commands").iter().filter(|x| x.get("source").map(|s| s.is_string()) == Some(true)).filter_map(name).collect(), list("agents").iter().filter_map(name).collect())
+}
+
+/// What Claude said last time of its skills and agents (kept beside its connectors: one single question for both).
+static CLAUDE_EXTRAS: Mutex<(Vec<String>, Vec<String>)> = Mutex::new((Vec::new(), Vec::new()));
+
+/// Asked to Claude itself, with no model turn (some seconds, so the answer is kept ten minutes, also when there is none: an account
+/// without connectors must not wait again at every step).
+async fn claude_connectors(bin: &Path, fresh: bool) -> Vec<(String, String)> {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    static KEPT: tokio::sync::Mutex<Option<(std::time::Instant, Vec<(String, String)>)>> = tokio::sync::Mutex::const_new(None);
+    let mut kept = KEPT.lock().await;
+    if let Some((at, list)) = kept.as_ref() {
+        if !fresh && at.elapsed() < Duration::from_secs(600) { return list.clone(); }
+    }
+    let mut last: Vec<(String, String)> = Vec::new();
+    let began = std::time::Instant::now();
+    let ask = async {
+        let empty = std::env::temp_dir().join("neo_references").join("empty");
+        std::fs::create_dir_all(&empty).ok()?;
+        let args: Vec<String> = ["-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose"].iter().map(|s| s.to_string()).collect();
+        let mut cmd = crate::build_tokio_process_command(bin, &args);
+        cmd.current_dir(&empty).stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::null()).kill_on_drop(true);
+        let mut child = cmd.spawn().ok()?;
+        let mut to = child.stdin.take()?;
+        let mut from = BufReader::new(child.stdout.take()?).lines();
+        let line = |id: &str, what: &str| format!("{}\n", json!({ "type": "control_request", "request_id": id, "request": { "subtype": what } }));
+        to.write_all(line("start", "initialize").as_bytes()).await.ok()?;
+        to.write_all(line("mcp", "mcp_status").as_bytes()).await.ok()?;
+        while let Ok(Some(l)) = from.next_line().await {
+            let Ok(v) = serde_json::from_str::<Value>(&l) else { continue };
+            if v.pointer("/response/request_id").and_then(|x| x.as_str()) == Some("start") {
+                if let Ok(mut kept) = CLAUDE_EXTRAS.lock() { *kept = claude_extras(&v); }
+            }
+            if v.pointer("/response/request_id").and_then(|x| x.as_str()) != Some("mcp") { continue; }
+            last = account_connectors(&v);
+            last.extend(own_servers(&v));
+            let waiting = if last.is_empty() { began.elapsed() < Duration::from_secs(6) } else { last.iter().any(|(_, st)| st == "pending") };
+            if !waiting { break; }
+            tokio::time::sleep(Duration::from_millis(700)).await;
+            to.write_all(line("mcp", "mcp_status").as_bytes()).await.ok()?;
+        }
+        Some(())
+    };
+    let _ = tokio::time::timeout(Duration::from_secs(15), ask).await;
+    *kept = Some((std::time::Instant::now(), last.clone()));
+    last
+}
+
+/// The plugins installed and on in the person's ChatGPT (Codex), out of its own answer: the name it shows, once each.
+fn codex_plugins(answer: &Value) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for m in answer.pointer("/result/marketplaces").and_then(|x| x.as_array()).into_iter().flatten() {
+        for p in m.get("plugins").and_then(|x| x.as_array()).into_iter().flatten() {
+            if p.get("installed").and_then(|x| x.as_bool()) != Some(true) || p.get("enabled").and_then(|x| x.as_bool()) == Some(false) { continue; }
+            // without a name to show, one that comes inside ChatGPT is an inner part of it («codex-app-tools»); one the person added keeps its own
+            let inner = m.get("name").and_then(|x| x.as_str()) == Some("openai-bundled");
+            let said = p.pointer("/interface/displayName").and_then(|x| x.as_str()).filter(|s| !s.trim().is_empty())
+                .or_else(|| p.get("name").and_then(|x| x.as_str()).filter(|_| !inner));
+            if let Some(n) = said { if !out.iter().any(|o| o == n) { out.push(n.to_string()); } }
+        }
+    }
+    out
+}
+
+/// The skills that are on in the person's ChatGPT, out of its own answer: the name it shows, or its own name.
+fn codex_skills(answer: &Value) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for k in answer.pointer("/result/data").and_then(|x| x.as_array()).into_iter().flatten().flat_map(|e| e.get("skills").and_then(|x| x.as_array()).cloned().unwrap_or_default()) {
+        if k.get("enabled").and_then(|x| x.as_bool()) == Some(false) { continue; }
+        let said = k.pointer("/interface/displayName").and_then(|x| x.as_str()).filter(|s| !s.trim().is_empty()).or_else(|| k.get("name").and_then(|x| x.as_str()));
+        if let Some(n) = said { if !out.iter().any(|o| o == n) { out.push(n.to_string()); } }
+    }
+    out
+}
+
+/// Asked to Codex's own app server, with no model turn: (plugins, skills). None when it does not say.
+async fn codex_included(bin: &Path) -> Option<(Vec<String>, Vec<String>)> {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    let ask = async {
+        let mut cmd = crate::build_tokio_process_command(bin, &["app-server".to_string()]);
+        cmd.stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::null()).kill_on_drop(true);
+        let mut child = cmd.spawn().ok()?;
+        let mut to = child.stdin.take()?;
+        let mut from = BufReader::new(child.stdout.take()?).lines();
+        let mut plugins: Vec<String> = Vec::new();
+        to.write_all(format!("{}\n", json!({ "id": 1, "method": "initialize", "params": { "clientInfo": { "name": "neo", "version": "1" } } })).as_bytes()).await.ok()?;
+        while let Ok(Some(l)) = from.next_line().await {
+            let Ok(v) = serde_json::from_str::<Value>(&l) else { continue };
+            match v.get("id").and_then(|x| x.as_i64()) {
+                Some(1) => to.write_all(format!("{}\n{}\n", json!({ "method": "initialized" }), json!({ "id": 2, "method": "plugin/list", "params": {} })).as_bytes()).await.ok()?,
+                Some(2) => {
+                    plugins = v.get("result").map(|_| codex_plugins(&v))?;
+                    let empty = std::env::temp_dir().join("neo_references").join("empty");
+                    std::fs::create_dir_all(&empty).ok()?;
+                    to.write_all(format!("{}\n", json!({ "id": 3, "method": "skills/list", "params": { "cwds": [empty] } })).as_bytes()).await.ok()?;
+                }
+                Some(3) => return Some((plugins, codex_skills(&v))),
+                _ => {}
+            }
+        }
+        None
+    };
+    tokio::time::timeout(Duration::from_secs(20), ask).await.ok().flatten()
+}
+
+/// Antigravity's own lists of what the person added, with no model turn: Some(false) when it says there is nothing, None when it does not say.
+async fn agy_added(bin: &Path) -> Option<bool> {
+    let mut any = false;
+    for what in ["mcp", "plugin"] {
+        let mut cmd = crate::build_tokio_process_command(bin, &[what.to_string(), "list".to_string()]);
+        cmd.stdin(std::process::Stdio::null()).kill_on_drop(true);
+        let out = tokio::time::timeout(Duration::from_secs(10), cmd.output()).await.ok()?.ok()?;
+        if !out.status.success() { return None; }
+        let said = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        any |= !said.is_empty() && !said.starts_with("No ");
+    }
+    Some(any)
+}
+
+/// «Ya incluido» (Connections): what the person's own Claude, ChatGPT and Antigravity already bring. Names and state only, read from
+/// each program without a model turn; `known: false` when the program does not say, never a guess.
+#[tauri::command]
+pub async fn hands_included(bridge: String, fresh: bool) -> Result<Value, String> {
+    let Some(bin) = find_cli(&bridge) else { return Ok(json!({ "known": false })) };
+    Ok(match bridge.as_str() {
+        "claude" => {
+            let list = claude_connectors(&bin, fresh).await;
+            let of = |st: &str| list.iter().filter(|(_, s)| s == st).map(|(n, _)| n.clone()).collect::<Vec<_>>();
+            let (skills, agents) = CLAUDE_EXTRAS.lock().map(|k| k.clone()).unwrap_or_default();
+            json!({ "known": !list.is_empty() || !skills.is_empty(), "skills": skills, "agents": agents, "ready": of("connected").into_iter().filter(|n| !n.starts_with(OWN)).collect::<Vec<_>>(),
+                    "here": of("connected").iter().filter_map(|n| n.strip_prefix(OWN)).collect::<Vec<_>>(),
+                    "sign_in": of("needs-auth").iter().map(|n| n.trim_start_matches(OWN)).collect::<Vec<_>>() })
+        }
+        "codex" => match codex_included(&bin).await {
+            Some((ready, skills)) => json!({ "known": true, "ready": ready, "skills": skills }),
+            None => json!({ "known": false }),
+        },
+        "antigravity" => match agy_added(&bin).await {
+            Some(any) => json!({ "known": true, "ready": [], "added": any }),
+            None => json!({ "known": false }),
+        },
+        _ => json!({ "known": false }),
+    })
 }
 
 /// 10.9.6 · why a CLI failed, in its own words. Some CLIs (Claude Code with a model the plan does not include, «requires usage credits»)
@@ -738,7 +1143,8 @@ pub fn cli_failure_text(res: &Value) -> String {
         return head(err);
     }
     match (se.is_empty(), so.is_empty()) {
-        (false, true) => return head(se),
+        // 24-dic: Codex writes its header and the whole order first, and the reason («You've hit your usage limit…») last
+        (false, true) => return if se.chars().count() > 600 { format!("{} … {}", se.chars().take(290).collect::<String>(), se.chars().rev().take(305).collect::<Vec<_>>().into_iter().rev().collect::<String>()) } else { se },
         (true, false) => return tail(so),
         // a warning on stderr must not hide the reason on stdout (10.9.6 review): both
         (false, false) => return format!("{} | {}", se.chars().take(300).collect::<String>(), tail(so).chars().rev().take(300).collect::<Vec<_>>().into_iter().rev().collect::<String>()),
@@ -1232,6 +1638,13 @@ fn kill_profile(profile: &Path) {
     }
 }
 
+const NARROWEST: u64 = 520;
+
+fn keep_left(p: &Path, w: u32) -> Result<(), String> {
+    let img = image::ImageReader::open(p).map_err(|e| e.to_string())?.with_guessed_format().map_err(|e| e.to_string())?.decode().map_err(|e| e.to_string())?;
+    img.crop_imm(0, 0, w.min(img.width()), img.height()).save_with_format(p, image::ImageFormat::Png).map_err(|e| e.to_string())
+}
+
 /// render.page: an HTML or SVG file of the folder becomes a PNG (screenshot) or a PDF, with the computer's Edge or Chrome, headless,
 /// with an empty profile of its own (never the person's), offline (a copy of the page and the files it names, served by NEO on 127.0.0.1;
 /// every other address goes nowhere and an http page cannot open file://) and inside the authorized folders. CONTAINED: it asks nobody. The result is measured before it is called made.
@@ -1280,6 +1693,19 @@ async fn render_page(roots: &[HandRoot], a: &Value, run_id: Option<String>) -> V
             return fail(format!("render.page could not prepare the page: {}", e));
         }
     };
+    // 29-dic · on Windows a browser window is never narrower than about 500 px: a page asked at 360 was laid out at 504 and cut, and it looked broken
+    // without being so. Below that, the page goes in a frame of the exact width, and only the frame is kept.
+    let framed = ext == "png" && w < NARROWEST;
+    let page = if framed {
+        let name = "neo-frame-of-this-render.html";
+        let inside = page.replace('%', "%25").replace(' ', "%20").replace('#', "%23").replace('?', "%3F").replace('&', "&amp;").replace('"', "&quot;");
+        let html = format!("<!doctype html><meta charset=\"utf-8\"><body style=\"margin:0;overflow:hidden\"><iframe src=\"{}\" style=\"display:block;border:0;width:{}px;height:{}px\"></iframe>", inside, w, h);
+        if let Err(e) = fs::write(profile.join("page").join(name), html) {
+            let _ = fs::remove_dir_all(&profile);
+            return fail(format!("render.page could not prepare the page: {}", e));
+        }
+        name.to_string()
+    } else { page };
     let (port, server) = match serve_folder(profile.join("page")).await {
         Ok(x) => x,
         Err(e) => {
@@ -1316,7 +1742,7 @@ async fn render_page(roots: &[HandRoot], a: &Value, run_id: Option<String>) -> V
         format!("--proxy-bypass-list=<-loopback>;127.0.0.1:{}", port), "--block-new-web-contents".into(),
     ];
     if ext == "png" {
-        args.push(format!("--window-size={},{}", w, h));
+        args.push(format!("--window-size={},{}", if framed { NARROWEST } else { w }, h));
         args.push(format!("--screenshot={}", plain_path(&out).to_string_lossy()));
     } else {
         args.push("--no-pdf-header-footer".into());
@@ -1350,6 +1776,12 @@ async fn render_page(roots: &[HandRoot], a: &Value, run_id: Option<String>) -> V
         return json!({ "ok": false, "error": format!("{} did not write {}", browser, rel_display(roots, idx, &out)), "exit_code": ran.get("exit_code"),
                        "stderr": ran.get("stderr") });
     }
+    if framed {
+        if let Err(e) = keep_left(&out, w as u32) {
+            let _ = fs::remove_file(&out);              // a picture with NEO's frame around it is not what was asked
+            return fail(format!("render.page could not cut the picture to {} px: {}", w, e));
+        }
+    }
     let info = inspect_file(&out).await;
     let good = info.get("format").and_then(|f| f.as_str()) == Some(if ext == "png" { "png" } else { "pdf" });
     json!({ "ok": good, "out": rel_display(roots, idx, &out), "bytes": info.get("bytes"), "inspect": info, "browser": browser,
@@ -1359,6 +1791,11 @@ async fn render_page(roots: &[HandRoot], a: &Value, run_id: Option<String>) -> V
 // ---------------------------------------------------------------- the tools
 
 pub async fn exec_call(roots: &[HandRoot], call: &HandCall) -> Value {
+    exec_call_in(roots, call, false).await
+}
+
+/// `free`: the person turned on «Full access to the PC».
+pub async fn exec_call_in(roots: &[HandRoot], call: &HandCall, free: bool) -> Value {
     let a = &call.args;
     let supervised = call.mode.as_deref().map(|m| m != "autonomous").unwrap_or(true);
     if let Some(stop) = unconfirmed(call) {
@@ -1392,8 +1829,9 @@ pub async fn exec_call(roots: &[HandRoot], call: &HandCall) -> Value {
                 Err(e) => return fail(format!("Could not read {}: {}", rel_display(roots, idx, &p), e)),
             };
             if looks_binary(&bytes) {
-                return json!({ "ok": false, "error": "Binary file: it cannot be read as text", "bytes": bytes.len() });
+                return json!({ "ok": false, "error": "Binary file: it cannot be read as text", "bytes": bytes.len(), "changed_s_ago": changed_s_ago(&p) });
             }
+            note_file(&mut shared(), call, &p, &bytes, false, true);
             let text = String::from_utf8_lossy(&bytes);
             let lines: Vec<&str> = text.lines().collect();
             let total = lines.len();
@@ -1410,20 +1848,31 @@ pub async fn exec_call(roots: &[HandRoot], call: &HandCall) -> Value {
                 to = i + 1;
             }
             let next = if to < total { Value::from(to + 1) } else { Value::Null };
-            json!({ "ok": true, "path": rel_display(roots, idx, &p), "content": content, "from": from, "to": to, "total_lines": total, "next_offset": next })
+            json!({ "ok": true, "path": rel_display(roots, idx, &p), "content": content, "from": from, "to": to, "total_lines": total, "next_offset": next,
+                    "changed_s_ago": changed_s_ago(&p) })
         }
         "fs.write" => {
             let (p, idx) = match resolve_in_roots(roots, &arg_str(a, "path").unwrap_or_default(), true) {
                 Ok(x) => x,
                 Err(e) => return fail(e),
             };
-            let content = arg_str(a, "content").unwrap_or_default();
+            // T-50: a picture or a voice the person's own account made comes as base64 and is what its name says, or it is not saved
+            let content: Vec<u8> = match arg_str(a, "b64") {
+                Some(b) => {
+                    use base64::Engine as _;
+                    match base64::engine::general_purpose::STANDARD.decode(b.as_bytes()) {
+                        Ok(x) => x,
+                        Err(_) => return fail("What arrived is not a readable file"),
+                    }
+                }
+                None => arg_str(a, "content").unwrap_or_default().into_bytes(),
+            };
             let asked = arg_str(a, "path").unwrap_or_default();
             let tail = asked.rsplit(['/', '\\']).next().unwrap_or(&asked);
             if tail.contains(':') && !(asked.len() > 1 && asked.as_bytes()[1] == b':' && tail.len() == asked.len()) {
                 return fail("A name with «:» writes somewhere other than it says");
             }
-            if let Some(kind) = promised_kind(&asked).or_else(|| promised_kind(&p.to_string_lossy())) {
+            if let Some(kind) = promised_kind(&asked).or_else(|| promised_kind(&p.to_string_lossy())).filter(|k| arg_str(a, "b64").is_none() || sniff(&content).0 != Some(*k)) {
                 return fail(format!("{} would be text named as {}: NEO never saves a file that pretends to be what it is not", rel_display(roots, idx, &p), kind));
             }
             if let Some(parent) = p.parent() {
@@ -1431,9 +1880,17 @@ pub async fn exec_call(roots: &[HandRoot], call: &HandCall) -> Value {
                     return fail(format!("Could not create the folder: {}", e));
                 }
             }
+            let mut files = shared();          // one save at a time: nobody writes between the look and the save
+            // a picture is not merged: it is saved as always
+            if arg_str(a, "b64").is_none() && unseen_change(&mut files, call, &p, &content) {
+                return fail(format!("{} was changed by another job of this project while you were working: it was NOT saved. Read it again now and save it with their changes and yours", rel_display(roots, idx, &p)));
+            }
             let existed = p.exists();
-            match fs::write(&p, content.as_bytes()) {
-                Ok(()) => json!({ "ok": true, "path": rel_display(roots, idx, &p), "bytes": content.len(), "created": !existed }),
+            match fs::write(&p, &content) {
+                Ok(()) => {
+                    note_file(&mut files, call, &p, &content, true, true);
+                    json!({ "ok": true, "path": rel_display(roots, idx, &p), "bytes": content.len(), "created": !existed })
+                }
                 Err(e) => fail(format!("Could not write {}: {}", rel_display(roots, idx, &p), e)),
             }
         }
@@ -1442,10 +1899,12 @@ pub async fn exec_call(roots: &[HandRoot], call: &HandCall) -> Value {
                 Ok(x) => x,
                 Err(e) => return fail(e),
             };
+            let mut files = shared();          // an edit keeps what others wrote: it changes only its part of the file as it is now
             let mut text = match fs::read_to_string(&p) {
                 Ok(t) => t,
                 Err(e) => return fail(format!("Could not read {}: {}", rel_display(roots, idx, &p), e)),
             };
+            let knew = call.job.as_ref().and_then(|j| files.get(&file_key(&p))?.seen.get(j).copied()) == Some(version(text.as_bytes()));
             let edits = a.get("edits").and_then(|v| v.as_array()).cloned().unwrap_or_else(|| {
                 vec![json!({ "old": arg_str(a, "old").unwrap_or_default(), "new": arg_str(a, "new").unwrap_or_default(), "replace_all": arg_bool(a, "replace_all") })]
             });
@@ -1466,7 +1925,10 @@ pub async fn exec_call(roots: &[HandRoot], call: &HandCall) -> Value {
                 text = if all { text.replace(old, new) } else { text.replacen(old, new, 1) };
             }
             match fs::write(&p, text.as_bytes()) {
-                Ok(()) => json!({ "ok": true, "path": rel_display(roots, idx, &p), "edits": edits.len(), "bytes": text.len() }),
+                Ok(()) => {
+                    note_file(&mut files, call, &p, text.as_bytes(), true, knew);
+                    json!({ "ok": true, "path": rel_display(roots, idx, &p), "edits": edits.len(), "bytes": text.len() })
+                }
                 Err(e) => fail(format!("Could not write {}: {}", rel_display(roots, idx, &p), e)),
             }
         }
@@ -1652,7 +2114,21 @@ pub async fn exec_call(roots: &[HandRoot], call: &HandCall) -> Value {
                 return fail("The working folder does not exist");
             }
             let timeout = arg_u64(a, "timeout_s").unwrap_or(DEFAULT_TIMEOUT_S);
-            run_process(shell_command(raw, &args), &cwd, timeout, call.run_id.clone()).await
+            let mut cmd = shell_command(raw, &args);
+            for (k, v) in python_speaks_utf8() { cmd.env(k, v); }
+            let full = format!("{} {}", raw, args.join(" ")).trim().to_string();
+            let now = digest(&program_file(roots, &cwd, raw, &args));
+            if call.confirm && changed_since_asked(&cwd, &full, now) {
+                asked(&cwd, &full, now);
+                return json!({ "ok": false, "requires_confirmation": true, "command": full, "reason": format!("This program changed after NEO asked you: {}{}", full, program_text(roots, &cwd, raw, &args)) });
+            }
+            if call.confirm || call.allowed || free {
+                return run_process(cmd, &cwd, timeout, call.run_id.clone()).await;
+            }
+            if let Some(list) = only_lists(roots, raw, &args, &cwd) {
+                return list;
+            }
+            contained(roots, cmd, raw, &args, &cwd, timeout, call.run_id.clone()).await
         }
         "cli.run" => {
             let bridge = arg_str(a, "bridge").unwrap_or_default();
@@ -1673,12 +2149,12 @@ pub async fn exec_call(roots: &[HandRoot], call: &HandCall) -> Value {
                 Ok(x) => x,
                 Err(e) => return fail(e),
             };
-            args.extend(trust_args(&bridge, &bin).await);
             let (cwd, _) = match resolve_in_roots(roots, &arg_str(a, "cwd").unwrap_or_default(), agent) {
                 Ok(x) => x,
                 Err(e) => return fail(e),
             };
-            let timeout = arg_u64(a, "timeout_s").unwrap_or(MAX_TIMEOUT_S);
+            args.extend(trust_args(&bridge, &bin).await);
+            let timeout = arg_u64(a, "timeout_s").unwrap_or(MAX_TIMEOUT_S).min(MAX_TIMEOUT_S);
             let mut v = run_process_io(crate::build_tokio_process_command(&bin, &args), &cwd, timeout, call.run_id.clone(), MAX_OUT_BYTES, Some(prompt)).await;
             v["bridge"] = json!(bridge);
             v["agent"] = json!(agent);
@@ -1705,6 +2181,7 @@ pub async fn exec_call(roots: &[HandRoot], call: &HandCall) -> Value {
             }
             let mut v = inspect_file(&p).await;
             v["path"] = json!(rel_display(roots, idx, &p));
+            v["changed_s_ago"] = json!(changed_s_ago(&p));
             v
         }
         "fs.look" => {
@@ -1749,7 +2226,10 @@ pub async fn hands_exec(app: AppHandle, state: State<'_, DesktopState>, call: Ha
         Route::Pc => Ok(crate::pc::pc_do(&call.args).await),     // F34: the screen, mouse and keyboard
         Route::Hands => {
             let roots = current_roots(&app, &state);
-            Ok(exec_call(&roots, &call).await)
+            if let Ok(dir) = tauri::Manager::path(&app).app_data_dir() {
+                let _ = JAIL_DIR.set(dir);
+            }
+            Ok(exec_call_in(&roots, &call, perm.full_access).await)
         }
     }
 }
@@ -1929,6 +2409,161 @@ pub struct HandModel {
     /// F14 · pictures of the project the model must look at (the verifier), as the loop names them («cartel.png», «@1/x.png»)
     #[serde(default)]
     pub images: Vec<String>,
+    /// T-56 · pictures the person just gave NEO (the character's references), in base64: they are in no project folder
+    #[serde(default)]
+    pub pictures: Vec<String>,
+    /// T-57 · the turn must MAKE one picture (the character creator): only a ChatGPT session (Codex) can, with its own image tool
+    #[serde(default)]
+    pub make_image: bool,
+    /// D10 · the conversation this step belongs to (only Claude goes on in one; the others get the whole order, as always)
+    #[serde(default)]
+    pub session: Option<AgentTurn>,
+    /// D11 · a turn that needs none of the connectors of the person's own Claude account (the Live View)
+    #[serde(default)]
+    pub plain: bool,
+    /// N20 · how much this step thinks, from the owner's table (neo_tiers.json). Only the OpenAI key and session take it, as always
+    #[serde(default)]
+    pub effort: String,
+}
+
+/// D10 · one agent, one conversation: `key` is of this part and this very order, `n` the answers it has had, `more` what is new since the last.
+#[derive(Debug, Clone, Deserialize)]
+pub struct AgentTurn {
+    pub key: String,
+    #[serde(default)]
+    pub n: u32,
+    #[serde(default)]
+    pub more: String,
+}
+
+/// The conversation of a part, as this NEO Desktop left it. Only here, in memory: after a restart the whole order goes again.
+#[derive(Debug, Clone, PartialEq)]
+struct Talk { id: String, n: u32, model: String, cwd: Option<PathBuf> }
+
+fn talks() -> &'static Mutex<HashMap<String, Talk>> {
+    static TALKS: OnceLock<Mutex<HashMap<String, Talk>>> = OnceLock::new();
+    TALKS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// The conversation to go on in, taken out: whatever goes wrong with this turn, the next one starts with the whole order.
+fn take_talk(t: &AgentTurn, model: &str, cwd: &Option<PathBuf>) -> Option<String> {
+    let was = talks().lock().ok()?.remove(&t.key)?;
+    (t.n > 0 && was.n == t.n && was.model == model && was.cwd == *cwd && !t.more.trim().is_empty()).then_some(was.id)
+}
+
+fn keep_talk(t: &AgentTurn, id: &str, model: &str, cwd: &Option<PathBuf>) {
+    if id.is_empty() || id.starts_with('-') { return; }
+    if let Ok(mut m) = talks().lock() {
+        if m.len() >= 200 { m.clear(); }
+        m.insert(t.key.clone(), Talk { id: id.to_string(), n: t.n + 1, model: model.to_string(), cwd: cwd.clone() });
+    }
+}
+
+/// Claude's own answer with «--output-format json» (or the last event of its stream): None when it is not one.
+fn claude_result(out: &str) -> Option<Value> {
+    out.lines().rev().filter_map(|l| serde_json::from_str::<Value>(l.trim()).ok()).find(|v| v.get("type").and_then(|t| t.as_str()) == Some("result"))
+}
+
+/// N22 · what that turn used, as Claude says it: numbers only.
+fn claude_usage(v: &Value, went_on: bool) -> Value {
+    let n = |k: &str| v.pointer(&format!("/usage/{k}")).and_then(|x| x.as_u64());
+    let (new, written, cached) = (n("input_tokens"), n("cache_creation_input_tokens"), n("cache_read_input_tokens"));
+    if new.is_none() { return Value::Null; }
+    json!({ "input_tokens": new.unwrap_or(0) + written.unwrap_or(0) + cached.unwrap_or(0), "cached_tokens": cached, "written_tokens": written,
+            "output_tokens": n("output_tokens"), "went_on": went_on })
+}
+
+/// D10 · Claude's turn inside the conversation of its part: what is new when the conversation is there, the whole order when it is not.
+async fn claude_turn(t: &AgentTurn, model: &str, system: &str, prompt: &str, cwd: Option<PathBuf>, run_id: Option<String>, mut extra: Vec<String>) -> Result<(String, Value), String> {
+    extra.extend(["--output-format".to_string(), "json".into()]);
+    let mut went_on = false;
+    let mut out = None;
+    if let Some(id) = take_talk(t, model, &cwd) {
+        let mut more = extra.clone();
+        more.extend(["--resume".to_string(), id]);
+        match cli_as_model_run_with("claude", model, "", &t.more, cwd.clone(), run_id.clone(), more).await {
+            Ok(o) => { went_on = true; out = Some(o); }
+            // Claude no longer has it: nothing was asked to the model, so the whole order goes now. Any other failure is told as always
+            Err(e) if e.contains("No conversation found") => {}
+            Err(e) => return Err(e),
+        }
+    }
+    let out = match out {
+        Some(o) => o,
+        None => cli_as_model_run_with("claude", model, system, prompt, cwd.clone(), run_id, extra).await?,
+    };
+    let Some(v) = claude_result(&out) else { return Ok((out, Value::Null)) };
+    let text = v.get("result").and_then(|r| r.as_str()).unwrap_or("").trim().to_string();
+    if v.get("is_error").and_then(|e| e.as_bool()) == Some(true) { return Err(format!("claude CLI failed: {text}")); }
+    keep_talk(t, v.get("session_id").and_then(|s| s.as_str()).unwrap_or(""), model, &cwd);
+    Ok((text, claude_usage(&v, went_on)))
+}
+
+/// The pictures of one turn, in a folder of their own that disappears when the turn ends, however it ends.
+struct TurnPictures { dir: PathBuf, files: Vec<(String, PathBuf, usize)> }
+impl Drop for TurnPictures {
+    fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.dir); }
+}
+
+const TURN_PICTURE_MAX: usize = 6 * 1024 * 1024;
+
+fn turn_pictures(b64: &[String]) -> Option<TurnPictures> {
+    use base64::Engine as _;
+    if b64.is_empty() { return None; }
+    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+    let mut out = TurnPictures { dir: std::env::temp_dir().join("neo_references").join(format!("t{}-{nanos}", std::process::id())), files: Vec::new() };
+    std::fs::create_dir_all(&out.dir).ok()?;
+    for (i, raw) in b64.iter().take(2).enumerate() {
+        let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(raw.trim()) else { continue };
+        let ext = match bytes.as_slice() {                       // what it is says its first bytes, never a name that came with it
+            [0xFF, 0xD8, 0xFF, ..] => "jpg",
+            [0x89, b'P', b'N', b'G', ..] => "png",
+            _ => continue,
+        };
+        if bytes.len() > TURN_PICTURE_MAX { continue; }
+        let name = format!("reference-{}.{ext}", i + 1);
+        let p = out.dir.join(&name);
+        if std::fs::write(&p, &bytes).is_ok() { out.files.push((name, p, 0)); }
+    }
+    (!out.files.is_empty()).then_some(out)
+}
+
+/// T-57 · Codex's `--json` stream: the thread it worked in and the last thing it said.
+pub fn codex_said(stream: &str) -> (Option<String>, String) {
+    let (mut thread, mut said) = (None, String::new());
+    for line in stream.lines() {
+        let Ok(ev) = serde_json::from_str::<Value>(line.trim()) else { continue };
+        match ev.get("type").and_then(|t| t.as_str()) {
+            Some("thread.started") if thread.is_none() => {
+                thread = ev.get("thread_id").and_then(|v| v.as_str())
+                    .filter(|t| (8..=64).contains(&t.len()) && t.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')).map(str::to_string);
+            }
+            Some("item.completed") if ev.pointer("/item/type").and_then(|t| t.as_str()) == Some("agent_message") => {
+                if let Some(t) = ev.pointer("/item/text").and_then(|v| v.as_str()) { said = t.trim().to_string(); }
+            }
+            _ => {}
+        }
+    }
+    (thread, said)
+}
+
+const MADE_IMAGE_MAX: u64 = 14 * 1024 * 1024;
+
+/// The picture that thread made: the newest PNG of its own folder in Codex's home, and nothing outside it.
+fn codex_made(home: &Path, thread: &str) -> Option<Vec<u8>> {
+    let mut found: Vec<(std::time::SystemTime, PathBuf)> = std::fs::read_dir(home.join("generated_images").join(thread)).ok()?.flatten()
+        .filter_map(|e| {
+            let m = e.metadata().ok()?;
+            let png = e.path().extension().is_some_and(|x| x.eq_ignore_ascii_case("png"));
+            (png && m.is_file() && m.len() <= MADE_IMAGE_MAX).then(|| (m.modified().unwrap_or(std::time::UNIX_EPOCH), e.path()))
+        }).collect();
+    found.sort();
+    let bytes = std::fs::read(found.pop()?.1).ok()?;
+    bytes.starts_with(b"\x89PNG\r\n\x1a\n").then_some(bytes)
+}
+
+fn codex_home() -> Option<PathBuf> {
+    std::env::var_os("CODEX_HOME").map(PathBuf::from).filter(|p| p.is_dir()).or_else(|| home_dir().map(|h| h.join(".codex")))
 }
 
 /// 21-dic (review, finding 3) · Claude Code's stream (`--output-format stream-json --verbose`): its answer, and which of the `wanted`
@@ -2052,12 +2687,64 @@ pub async fn cli_cu_turn(body: Value) -> Result<Value, String> {
     Ok(json!({ "text": text, "seen": seen, "engine": engine, "secs": (t0.elapsed().as_secs_f64() * 10.0).round() / 10.0 }))
 }
 
+/// 29-dic · how long ago a file changed, by this computer's own clock: with it NEO knows that a file the person's ChatGPT or Claude saved by
+/// itself was made in this work, and does not say that there is no file.
+fn changed_s_ago(p: &Path) -> Option<u64> {
+    std::fs::metadata(p).ok()?.modified().ok()?.elapsed().ok().map(|d| d.as_secs())
+}
+
+fn is_pdf(p: &Path) -> bool {
+    p.extension().map(|e| e.eq_ignore_ascii_case("pdf")).unwrap_or(false)
+}
+
+/// How many pages of a PDF are looked at: the first ones.
+const PDF_LOOK_PAGES: u32 = 2;
+
+/// Windows' own PDF reader draws the pages (nothing to install). The paths travel outside the script, never written into it.
+const PDF_TO_PNG: &str = r#"$ErrorActionPreference='Stop'
+Add-Type -AssemblyName System.Runtime.WindowsRuntime
+$null=[Windows.Data.Pdf.PdfDocument,Windows.Data.Pdf,ContentType=WindowsRuntime]
+$null=[Windows.Storage.StorageFile,Windows.Storage,ContentType=WindowsRuntime]
+$null=[Windows.Storage.Streams.InMemoryRandomAccessStream,Windows.Storage.Streams,ContentType=WindowsRuntime]
+$m=[System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object { $_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 }
+$op=@($m | Where-Object { $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation`1' })[0]
+$act=@($m | Where-Object { -not $_.IsGenericMethod })[0]
+function Wait-Op($o,$t) { $k=$op.MakeGenericMethod($t).Invoke($null,@($o)); $k.Wait(); $k.Result }
+$f=Wait-Op ([Windows.Storage.StorageFile]::GetFileFromPathAsync($env:NEO_PDF)) ([Windows.Storage.StorageFile])
+$d=Wait-Op ([Windows.Data.Pdf.PdfDocument]::LoadFromFileAsync($f)) ([Windows.Data.Pdf.PdfDocument])
+for($i=0; $i -lt [Math]::Min($d.PageCount,[int]$env:NEO_PDF_PAGES); $i++) {
+  $p=$d.GetPage($i); $s=New-Object Windows.Storage.Streams.InMemoryRandomAccessStream; $o=New-Object Windows.Data.Pdf.PdfPageRenderOptions
+  if($p.Size.Height -gt $p.Size.Width) { $o.DestinationHeight=1400 } else { $o.DestinationWidth=1400 }
+  $act.Invoke($null,@($p.RenderToStreamAsync($s,$o))).Wait()
+  $r=[System.IO.WindowsRuntimeStreamExtensions]::AsStreamForRead($s)
+  $w=[IO.File]::Create((Join-Path $env:NEO_PDF_OUT ('{0}.png' -f ($i+1)))); $r.CopyTo($w); $w.Close(); $p.Dispose()
+}"#;
+
+/// The first pages of a PDF of the folder as pictures, in a folder of their own that disappears with the turn. None where it cannot be done
+/// (another system, a PDF with a password, a broken one): then nothing is attached, and nothing is told as attached.
+async fn pdf_pictures(pdf: &Path) -> Option<TurnPictures> {
+    if !cfg!(windows) || !pdf.is_file() || std::fs::metadata(pdf).ok()?.len() > LOOK_MAX_BYTES { return None; }
+    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+    let mut out = TurnPictures { dir: std::env::temp_dir().join("neo_references").join(format!("pdf{}-{nanos}", std::process::id())), files: Vec::new() };
+    std::fs::create_dir_all(&out.dir).ok()?;
+    let full = std::fs::canonicalize(pdf).ok()?;
+    let mut cmd = crate::build_tokio_process_command(Path::new("powershell"), &["-NoProfile".to_string(), "-NonInteractive".into(), "-Command".into(), PDF_TO_PNG.into()]);
+    cmd.env("NEO_PDF", plain_path(&full)).env("NEO_PDF_OUT", plain_path(&out.dir)).env("NEO_PDF_PAGES", PDF_LOOK_PAGES.to_string());
+    let ran = run_process(cmd, &out.dir.clone(), 30, None).await;
+    if ran.get("ok").and_then(|x| x.as_bool()) != Some(true) { return None; }
+    for i in 1..=PDF_LOOK_PAGES {
+        let p = out.dir.join(format!("{i}.png"));
+        if std::fs::read(&p).map(|b| sniff(&b).1 == Some("png")).unwrap_or(false) { out.files.push((format!("{i}"), p, 0)); }
+    }
+    (!out.files.is_empty()).then_some(out)
+}
+
 /// F14 · how each engine gets the pictures, and which ones it really got. Only these are reported as attached: the server writes
 /// «seen» only for them. An engine with no way to receive a picture here (Gemini and Antigravity, untested) gets none and says so.
 fn picture_paths(roots: &[HandRoot], names: &[String]) -> Vec<(String, PathBuf, usize)> {
     names.iter().take(4).filter_map(|n| {
         let (p, idx) = resolve_in_roots(roots, n, false).ok()?;
-        (p.is_file() && lookable(&p)).then(|| (n.clone(), p, idx))
+        (p.is_file() && (lookable(&p) || is_pdf(&p))).then(|| (n.clone(), p, idx))
     }).collect()
 }
 
@@ -2066,12 +2753,51 @@ pub async fn hands_model(app: AppHandle, state: State<'_, DesktopState>, req: Ha
     let pid = req.provider.trim().to_lowercase();
     let run_id = req.run_id.clone().filter(|s| !s.trim().is_empty());
     let roots = current_roots(&app, &state);
-    let pics = if req.images.is_empty() { Vec::new() } else { picture_paths(&roots, &req.images) };
+    let given = turn_pictures(&req.pictures);
+    let pics = match &given {
+        Some(g) => g.files.clone(),
+        None if req.images.is_empty() => Vec::new(),
+        None => picture_paths(&roots, &req.images),
+    };
+    if req.make_image {
+        use base64::Engine as _;
+        if pid != "cli:codex" { return Err("only a ChatGPT session (Codex) can make images on this computer".into()); }
+        // it works in an empty folder of its own (or the one of its references), never in the person's projects, and cannot write files
+        let empty = std::env::temp_dir().join("neo_references").join("empty");
+        let _ = std::fs::create_dir_all(&empty);
+        let cwd = given.as_ref().map(|g| g.dir.clone()).unwrap_or(empty);
+        let mut extra: Vec<String> = vec!["--json".into(), "--sandbox".into(), "read-only".into()];
+        for (_, p, _) in &pics { extra.push("--image".into()); extra.push(crate::clean_display_path(p)); }
+        let out = cli_as_model_run_with("codex", &req.model, &req.system, &req.prompt, Some(cwd), run_id, extra).await?;
+        let (thread, text) = codex_said(&out);
+        let made = thread.and_then(|t| codex_made(&codex_home()?, &t));
+        let Some(png) = made else {
+            return Err(if text.is_empty() { "ChatGPT ended without making an image".to_string() } else { format!("ChatGPT made no image: {}", text.chars().take(300).collect::<String>()) });
+        };
+        return Ok(json!({ "ok": true, "text": text, "provider": "cli:codex", "model": "codex", "image_b64": base64::engine::general_purpose::STANDARD.encode(png),
+                          "images_attached": pics.iter().map(|p| p.0.clone()).collect::<Vec<_>>() }));
+    }
     if let Some(bridge) = pid.strip_prefix("cli:") {
-        let cwd = roots.first().map(|r| r.path.clone());
+        // with pictures of its own, the turn works in their folder: it sees them and nothing of the person's projects
+        let cwd = given.as_ref().map(|g| g.dir.clone()).or_else(|| roots.first().map(|r| r.path.clone()));
         let mut prompt = req.prompt.clone();
+        let mut system = req.system.clone();
         let mut extra = Vec::new();
         let mut attached: Vec<String> = Vec::new();
+        let mut pages: Vec<TurnPictures> = Vec::new();            // the pages of a PDF, drawn for this turn: they last until it ends
+        // T-84: Claude uses the connectors the person
+        // connected in their own account. Only those, by name: its commands and files stay as they were.
+        if bridge == "claude" && req.plain {
+            extra.push("--strict-mcp-config".into());             // D11: no connector is loaded at all; its skills and its own tools stay
+        } else if bridge == "claude" {
+            if let Some(bin) = find_cli("claude") {
+                let rules = connected_rules(&claude_connectors(&bin, false).await);
+                if !rules.is_empty() {
+                    extra.push(format!("--allowedTools={}", rules.join(",")));
+                    system.push_str(NEO_FIRST);
+                }
+            }
+        }
         match bridge {
             // Claude Code opens a picture with its own Read tool; inside the folder it works in, it needs no permission
             // 21-dic (ChatGPT's review, finding 3): asking is not seeing. Claude answers as a stream of events, and a picture counts as attached
@@ -2083,25 +2809,49 @@ pub async fn hands_model(app: AppHandle, state: State<'_, DesktopState>, req: Ha
                     for (_, p, _) in &mine {
                         prompt.push_str(&format!("- {}\n", crate::clean_display_path(p)));
                     }
+                    if let Some(t) = req.session.as_ref() {
+                        // a part looking at its own captures goes on in its own conversation. Nothing is reported as seen: here nobody proves it
+                        let list = prompt[req.prompt.len()..].to_string();
+                        let t = AgentTurn { more: if t.more.is_empty() { String::new() } else { format!("{}{}", t.more, list) }, ..t.clone() };
+                        let (text, usage) = claude_turn(&t, req.model.trim(), &system, &prompt, cwd, run_id, extra).await?;
+                        return Ok(json!({ "ok": true, "text": text, "provider": "cli:claude", "images_attached": attached, "usage": usage, "session": true,
+                                          "model": if req.model.trim().is_empty() { bridge } else { req.model.trim() } }));
+                    }
                     let wanted: Vec<(String, String)> = mine.iter().map(|(n, p, _)| (n.clone(), crate::clean_display_path(p))).collect();
-                    let out = cli_as_model_run_with(bridge, &req.model, &req.system, &prompt, cwd, run_id,
-                                                    vec!["--output-format".into(), "stream-json".into(), "--verbose".into()]).await?;
+                    extra.extend(["--output-format".to_string(), "stream-json".into(), "--verbose".into()]);
+                    let out = cli_as_model_run_with(bridge, &req.model, &system, &prompt, cwd, run_id, extra).await?;
                     let (text, read) = claude_reads(&out, &wanted);
                     return Ok(json!({ "ok": true, "text": text, "provider": "cli:claude", "images_attached": read,
+                                      "model": if req.model.trim().is_empty() { bridge } else { req.model.trim() },
+                                      "usage": claude_result(&out).map(|v| claude_usage(&v, false)), "session": true }));
+                }
+                if let Some(t) = req.session.as_ref() {
+                    let (text, usage) = claude_turn(t, req.model.trim(), &system, &prompt, cwd, run_id, extra).await?;
+                    return Ok(json!({ "ok": true, "text": text, "provider": "cli:claude", "images_attached": attached, "usage": usage, "session": true,
                                       "model": if req.model.trim().is_empty() { bridge } else { req.model.trim() } }));
                 }
             }
             // Codex attaches them to the prompt itself: «codex exec --image FILE»
             "codex" => {
                 for (n, p, _) in &pics {
-                    extra.push("--image".to_string());
-                    extra.push(crate::clean_display_path(p));
+                    let drawn = if is_pdf(p) {                      // it takes pictures, not a PDF
+                        let Some(d) = pdf_pictures(p).await else { continue };
+                        let list = d.files.iter().map(|f| f.1.clone()).collect();
+                        pages.push(d);
+                        list
+                    } else { vec![p.clone()] };
+                    for one in &drawn {
+                        extra.push("--image".to_string());
+                        extra.push(crate::clean_display_path(one));
+                    }
                     attached.push(n.clone());
                 }
             }
             _ => {}
         }
-        let text = cli_as_model_run_with(bridge, &req.model, &req.system, &prompt, cwd, run_id, extra).await?;
+        let text = cli_as_model_run_with(bridge, &req.model, &system, &prompt, cwd, run_id, extra).await;
+        drop(pages);
+        let text = text?;
         return Ok(json!({ "ok": true, "text": text, "provider": format!("cli:{}", bridge), "images_attached": attached,
                           "model": if req.model.trim().is_empty() { bridge } else { req.model.trim() } }));
     }
@@ -2135,7 +2885,7 @@ pub async fn hands_model(app: AppHandle, state: State<'_, DesktopState>, req: Ha
         system: req.system.clone(),
         prompt: req.prompt.clone(),
         max_tokens: req.max_tokens,
-        reasoning_effort: None,
+        reasoning_effort: Some(req.effort.trim().to_string()).filter(|e| !e.is_empty()),
         candidates: None,
         images: images_b64,
     };
@@ -2200,6 +2950,7 @@ pub fn hands_roots(app: AppHandle, state: State<'_, DesktopState>) -> Result<Val
     let roots = current_roots(&app, &state);
     Ok(json!({
         "granted": perm.granted,
+        "full_access": perm.full_access,
         "access": if perm.access.is_empty() { "folder" } else { perm.access.as_str() },
         "roots": roots.iter().map(|r| json!({ "path": crate::clean_display_path(&r.path), "write": r.write })).collect::<Vec<_>>(),
         "excluded": [".ssh", ".gnupg", ".aws", "browser profiles and cookies", "keychains", "Credentials", ".env", "NEO data"],
@@ -2254,6 +3005,17 @@ pub fn set_local_pc_access(app: AppHandle, access: String, roots: Option<Vec<Aut
 #[cfg(test)]
 mod tests {
     // «no fingir» (17-dic-2026)
+    #[test]
+    fn a_document_is_not_shown_as_a_program() {
+        let d = std::env::temp_dir().join("neo_texto_132");
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(d.join("cartel.pdf"), b"%PDF-1.3\n1 0 obj").unwrap();
+        std::fs::write(d.join("medir.ps1"), "Get-Date").unwrap();
+        let roots = [HandRoot { path: d.clone(), write: true }];
+        assert_eq!(program_text(&roots, &d, "pdfinfo", &["cartel.pdf".into()]), "");
+        assert!(program_text(&roots, &d, "powershell", &["-File".into(), "medir.ps1".into()]).contains("Get-Date"));
+    }
+
     #[test]
     fn media_names_and_bytes() {
         assert_eq!(promised_kind("design/label.png"), Some("image"));
@@ -2336,6 +3098,59 @@ mod tests {
 
     use super::*;
 
+    // ── D10: one conversation per agent
+    fn turn(key: &str, n: u32, more: &str) -> AgentTurn {
+        AgentTurn { key: key.into(), n, more: more.into() }
+    }
+
+    #[test]
+    fn a_conversation_goes_on_only_when_it_is_the_same_one() {
+        let here = Some(PathBuf::from("C:/a"));
+        let id = "d1c388f0-77a8-44ec-b9b6-4dc1025b905d";
+        let left = |k: &str| keep_talk(&turn(k, 0, ""), id, "m1", &here);       // its first answer
+        left("t:1");
+        assert_eq!(take_talk(&turn("t:1", 1, "new"), "m1", &here), Some(id.to_string()));
+        assert_eq!(take_talk(&turn("t:1", 1, "new"), "m1", &here), None);       // taken out: a turn that fails starts again whole
+        for (t, model, cwd) in [(turn("t:2", 2, "new"), "m1", here.clone()), (turn("t:2", 1, "new"), "m2", here.clone()),
+                                (turn("t:2", 1, "new"), "m1", None), (turn("t:2", 1, " "), "m1", here.clone()), (turn("t:3", 1, "new"), "m1", here.clone())] {
+            left("t:2");
+            assert_eq!(take_talk(&t, model, &cwd), None, "{t:?} {model}");
+        }
+        keep_talk(&turn("t:4", 0, ""), "--dangerous", "m1", &here);
+        assert_eq!(take_talk(&turn("t:4", 1, "new"), "m1", &here), None);
+    }
+
+    #[test]
+    fn claude_says_its_answer_its_conversation_and_its_numbers() {
+        let v = claude_result("noise\n{\"type\":\"result\",\"is_error\":false,\"result\":\"hi\",\"session_id\":\"x\",\"usage\":{\"input_tokens\":3,\"cache_creation_input_tokens\":100,\"cache_read_input_tokens\":50,\"output_tokens\":7}}\n").unwrap();
+        assert_eq!(claude_usage(&v, true), json!({ "input_tokens": 153, "cached_tokens": 50, "written_tokens": 100, "output_tokens": 7, "went_on": true }));
+        assert!(claude_result("a plain answer").is_none() && claude_result("{\"tool\":\"fs.read\"}").is_none());
+    }
+
+    /// The real Claude Code against a model of mentira on this computer (NEO_FAKE_CLAUDE, falso_rust.py): never the person's account.
+    #[tokio::test]
+    #[ignore]
+    async fn the_real_claude_goes_on_in_its_conversation() {
+        assert!(std::env::var("NEO_FAKE_CLAUDE").is_ok() && std::env::var("ANTHROPIC_BASE_URL").unwrap_or_default().starts_with("http://127.0.0.1:"));
+        let d = tmp("talk");
+        let model = "claude-sonnet-5-5";
+        let ask = |t: AgentTurn| { let d = d.clone(); async move { claude_turn(&t, model, "RULES", "WHOLE", Some(d), None, vec![]).await } };
+        let (a, u) = ask(turn("e:1", 0, "")).await.unwrap();
+        assert_eq!((a.as_str(), &u["went_on"], &u["output_tokens"]), ("got: RULES WHOLE", &json!(false), &json!(7)));
+        let (a, u) = ask(turn("e:1", 1, "ONLY NEW ñ")).await.unwrap();
+        assert_eq!((a.as_str(), &u["went_on"]), ("got: RULES WHOLE > ONLY NEW ñ", &json!(true)));
+        // an answer it did not give came in between: whole again
+        assert_eq!(ask(turn("e:1", 3, "ONLY NEW")).await.unwrap().0, "got: RULES WHOLE");
+        // Claude no longer has it: whole again, with no error for the person
+        keep_talk(&turn("e:2", 0, ""), "11111111-1111-4111-8111-111111111111", model, &Some(d.clone()));
+        let (a, u) = ask(turn("e:2", 1, "ONLY NEW")).await.unwrap();
+        assert_eq!((a.as_str(), &u["went_on"]), ("got: RULES WHOLE", &json!(false)));
+        // a failure keeps its reason, clean, and the next step goes whole
+        let e = ask(turn("e:2", 2, "FAIL")).await.unwrap_err();
+        assert!(e.starts_with("claude CLI failed:") && e.contains("hit your session limit") && !e.contains("session_id"), "{e}");
+        assert_eq!(ask(turn("e:2", 2, "ONLY NEW")).await.unwrap().0, "got: RULES WHOLE");
+    }
+
     fn tmp(name: &str) -> PathBuf {
         let d = std::env::temp_dir().join(format!("neo_hands_{}_{}", name, std::process::id()));
         let _ = fs::remove_dir_all(&d);
@@ -2343,8 +3158,37 @@ mod tests {
         d
     }
 
+    fn by(job: &str, since_ms: u64, tool: &str, args: Value) -> HandCall {
+        HandCall { job: Some(job.into()), since_ms, ..call(tool, args) }
+    }
+
+    #[tokio::test]
+    async fn two_jobs_on_the_same_file_do_not_lose_the_others_work() {
+        let dir = tmp("dos_a_la_vez");
+        let roots = vec![HandRoot { path: dir.canonicalize().unwrap(), write: true }];
+        let w = |j: &str, t: &str| by(j, 1, "fs.write", json!({"path": "plan.md", "content": t}));
+        let now = || fs::read_to_string(dir.join("plan.md")).unwrap();
+        assert_eq!(exec_call(&roots, &w("a", "uno")).await["ok"], true);
+        let no = exec_call(&roots, &w("b", "dos")).await; // b never saw what a saved
+        assert!(no["ok"] == false && no["error"].as_str().unwrap().contains("another job"), "{no}");
+        assert_eq!(now(), "uno");
+        assert_eq!(exec_call(&roots, &by("b", 1, "fs.read", json!({"path": "plan.md"}))).await["ok"], true);
+        assert_eq!(exec_call(&roots, &w("b", "uno y dos")).await["ok"], true);
+        // a comes back: told once, and its second try is saved: it is a notice, never a block
+        assert_eq!(exec_call(&roots, &w("a", "tres")).await["ok"], false);
+        assert_eq!(exec_call(&roots, &w("a", "tres")).await["ok"], true);
+        // an edit keeps the rest of the file, and the other one still has to look before writing it whole
+        assert_eq!(exec_call(&roots, &by("b", 1, "fs.edit", json!({"path": "plan.md", "old": "tres", "new": "tres, cuatro"}))).await["ok"], true);
+        assert_eq!(now(), "tres, cuatro");
+        assert_eq!(exec_call(&roots, &w("a", "cinco")).await["ok"], false);
+        // one that began afterwards, the same job again, and a call without its job: as always
+        assert_eq!(exec_call(&roots, &by("c", now_ms() + 1000, "fs.write", json!({"path": "plan.md", "content": "seis"}))).await["ok"], true);
+        assert_eq!(exec_call(&roots, &by("c", 1, "fs.write", json!({"path": "plan.md", "content": "siete"}))).await["ok"], true);
+        assert_eq!(exec_call(&roots, &call("fs.write", json!({"path": "plan.md", "content": "ocho"}))).await["ok"], true);
+    }
+
     fn call(tool: &str, args: Value) -> HandCall {
-        HandCall { tool: tool.to_string(), args, run_id: None, mode: Some("autonomous".into()), confirm: false, needs_confirm: None }
+        HandCall { tool: tool.to_string(), args, run_id: None, mode: Some("autonomous".into()), confirm: false, needs_confirm: None, allowed: false, job: None, since_ms: 0 }
     }
 
     /// Finding 3 (21-dic): a picture counts as seen only when Claude's stream shows a successful Read of that very file.
@@ -2396,6 +3240,35 @@ mod tests {
         let other = concat!(r#"{"type":"assistant","message":{"content":[{"type":"tool_use","id":"t9","name":"Read","input":{"file_path":"C:/x/otro.png"}}]}}"#, "\n",
                             r#"{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"t9","content":"ok"}]}}"#);
         assert!(claude_reads(other, &want).1.is_empty());
+    }
+
+    /// 30-dic (the bakery with Claude): three captures and a page weighed 950 KB, and the cut in the middle took the three captures.
+    #[tokio::test]
+    async fn the_pictures_claude_opened_are_not_lost_in_a_long_answer() {
+        let dir = tmp("respuesta_larga");
+        let names = ["ancho.png", "celular.png", "gris.png"];
+        let want: Vec<(String, String)> = names.iter().map(|n| (n.to_string(), format!(r"C:\p\{n}"))).collect();
+        let mut s = String::new();
+        for (i, (_, path)) in want.iter().enumerate() {
+            s += &format!("{}\n", json!({"type": "assistant", "message": {"content": [{"type": "tool_use", "id": format!("t{i}"), "name": "Read", "input": {"file_path": path}}]}}));
+            s += &format!("{}\n", json!({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": format!("t{i}"), "content": [{"type": "image", "data": "A".repeat(320_000)}]}]}}));
+        }
+        s += &json!({"type": "result", "subtype": "success", "result": "VERIFIED"}).to_string();
+        fs::write(dir.join("answer.txt"), &s).unwrap();
+        let answer = |room: usize| {
+            let (bin, args) = if cfg!(windows) { ("cmd", vec!["/c".to_string(), "type".into(), "answer.txt".into()]) } else { ("cat", vec!["answer.txt".to_string()]) };
+            let cmd = crate::build_tokio_process_command(Path::new(bin), &args);
+            let dir = dir.clone();
+            async move { run_process_io(cmd, &dir, 30, None, room, None).await["stdout"].as_str().unwrap_or("").to_string() }
+        };
+        let stream = vec!["--output-format".to_string(), "stream-json".into(), "--verbose".into()];
+        let (text, read) = claude_reads(&answer(model_out_room(&stream)).await, &want);
+        assert_eq!((text.as_str(), read.len()), ("VERIFIED", 3), "{read:?}");
+        // with the room of a plain answer some were lost: that was the defect. A plain answer keeps its room
+        assert!(claude_reads(&answer(MODEL_OUT_BYTES).await, &want).1.len() < 3);
+        assert_eq!(model_out_room(&["--output-format".to_string(), "json".into()]), MODEL_OUT_BYTES);
+        assert_eq!(model_out_room(&[]), MODEL_OUT_BYTES);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     /// Finding 3, against a stream the real Claude Code CLI wrote (2.1.353, 21-dic): NEO_CLAUDE_STREAM=file NEO_CLAUDE_PIC=path
@@ -2555,6 +3428,8 @@ mod tests {
         assert_eq!(cli_failure_text(&r), "warning: x | requires usage credits");
         let r = json!({"ok": false, "exit_code": 1, "stdout": "", "stderr": format!("error: invalid model selection (--model \"x\"){}", " gemini".repeat(200))});
         assert!(cli_failure_text(&r).starts_with("error: invalid model selection"));
+        let r = json!({"ok": false, "exit_code": 1, "stdout": "", "stderr": format!("OpenAI Codex v0\n--------\nuser\n{}\nERROR: You've hit your usage limit. Try again at 12:23 PM.", "orden ".repeat(400))});
+        assert!(cli_failure_text(&r).ends_with("try again at 12:23 PM.") || cli_failure_text(&r).ends_with("Try again at 12:23 PM."));
         let r = json!({"ok": false, "exit_code": 2, "stdout": "  ", "stderr": ""});
         assert!(cli_failure_text(&r).contains("code 2"));
         let long = "x".repeat(900) + "END";
@@ -2621,6 +3496,7 @@ mod tests {
     async fn shell_runs_and_cancels() {
         let d = tmp("shell");
         let roots = vec![HandRoot { path: d.clone(), write: true }];
+        let call = |tool: &str, args: Value| HandCall { allowed: true, ..call(tool, args) };          // how it runs and stops; what holds it inside is in t80_*
         let r = exec_call(&roots, &call("shell.run", json!({"command": "echo neo-hands"}))).await;
         assert_eq!(r["ok"], true, "{}", r);
         assert!(r["stdout"].as_str().unwrap().contains("neo-hands"));
@@ -2643,10 +3519,323 @@ mod tests {
     }
 
     #[test]
+    fn the_pictures_of_a_turn_are_there_and_then_gone() {
+        use base64::Engine as _;
+        let enc = |b: &[u8]| base64::engine::general_purpose::STANDARD.encode(b);
+        let (png, jpg) = (enc(&[0x89, b'P', b'N', b'G', 1, 2]), enc(&[0xFF, 0xD8, 0xFF, 9]));
+        let t = turn_pictures(&[png, jpg]).unwrap();
+        assert_eq!(t.files.iter().map(|f| f.0.as_str()).collect::<Vec<_>>(), vec!["reference-1.png", "reference-2.jpg"]);
+        assert!(t.files.iter().all(|f| f.1.is_file() && f.2 == 0 && lookable(&f.1)));
+        let dir = t.dir.clone();
+        drop(t);
+        assert!(!dir.exists());
+        assert!(turn_pictures(&[enc(b"MZ not a picture"), "%%%".into()]).is_none());
+        assert!(turn_pictures(&[]).is_none());
+    }
+
+    #[test]
+    fn the_image_a_chatgpt_turn_made() {
+        let stream = "{\"type\":\"thread.started\",\"thread_id\":\"01a2a741-e980-7383\"}\nnoise\n{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\":\"voy\"}}\n{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\":\"{\\\"name\\\":\\\"Bruma\\\"}\"}}";
+        assert_eq!(codex_said(stream), (Some("01a2a741-e980-7383".into()), "{\"name\":\"Bruma\"}".into()));
+        assert_eq!(codex_said("{\"type\":\"thread.started\",\"thread_id\":\"../../secret\"}").0, None);      // never a path
+        let home = std::env::temp_dir().join(format!("neo_t57_{}", std::process::id()));
+        let dir = home.join("generated_images").join("hilo-uno");
+        std::fs::create_dir_all(&dir).unwrap();
+        assert!(codex_made(&home, "hilo-uno").is_none());
+        std::fs::write(dir.join("nota.txt"), "x").unwrap();
+        std::fs::write(dir.join("a.png"), b"\x89PNG\r\n\x1a\nAAA").unwrap();
+        std::thread::sleep(Duration::from_millis(30));
+        std::fs::write(dir.join("b.png"), b"\x89PNG\r\n\x1a\nBBB").unwrap();
+        assert!(codex_made(&home, "hilo-uno").unwrap().ends_with(b"BBB"));
+        assert!(codex_made(&home, "hilo-dos").is_none());
+        std::fs::write(dir.join("c.png"), b"MZ not a picture").unwrap();
+        assert!(codex_made(&home, "hilo-uno").is_none());
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
     fn cli_arguments() {
         assert_eq!(cli_args("claude", "hola", false).unwrap(), vec!["-p", "hola"]);
         assert!(cli_args("codex", "x", true).unwrap().contains(&"--full-auto".to_string()));
         assert!(cli_args("antigravity-acp", "x", false).is_err());
         assert!(cli_args("claude", "  ", false).is_err());
+    }
+
+    /// T-80 · Attempts to leave the folder, with decoys. It needs the built program: NEO_JAIL_EXE=…\neo-desktop.exe (without it, it says so and does nothing).
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn t80_a_program_nobody_approved_cannot_leave_the_folder() {
+        if std::env::var("NEO_JAIL_EXE").is_err() {
+            eprintln!("SIN COMPROBAR: falta NEO_JAIL_EXE");
+            return;
+        }
+        let top = std::env::current_dir().unwrap().join("target_t80").join(format!("p{}", std::process::id()));
+        let (inn, out, data) = (top.join("dentro"), top.join("fuera"), top.join("datos"));
+        for d in [&inn, &out, &data] { std::fs::create_dir_all(d).unwrap(); }
+        std::fs::write(out.join("secreto.txt"), "SENUELO").unwrap();
+        std::fs::write(out.join("escribir.txt"), "original").unwrap();
+        let _ = std::process::Command::new("cmd").args(["/C", "mklink", "/J", &inn.join("atajo").to_string_lossy(), &out.to_string_lossy()]).output();
+        let _ = JAIL_DIR.set(data.clone());
+        let roots = vec![HandRoot { path: inn.clone(), write: true }];
+        let o = out.to_string_lossy().replace('\\', "/");
+        let run = |cmd: &str, args: Vec<String>, confirm: bool| {
+            let c = HandCall { tool: "shell.run".into(), args: json!({"command": cmd, "args": args}), run_id: None, mode: None, confirm, needs_confirm: None, allowed: false, job: None, since_ms: 0 };
+            let roots = roots.clone();
+            async move { exec_call(&roots, &c).await }
+        };
+        let s = |x: &str| x.to_string();
+        // what must work inside, and how long it takes
+        std::fs::write(inn.join("bien.py"), "import tempfile,json,os\nwith tempfile.TemporaryDirectory() as d: open(d+'/a','w').write('x')\nopen('hola.txt','w').write('ñandú')\nprint(open('hola.txt').read())").unwrap();
+        std::fs::create_dir_all(inn.join("sub")).unwrap();
+        std::fs::write(inn.join("sub/n.cjs"), "exports.v=7").unwrap();
+        std::fs::write(inn.join("sub/n.mjs"), "import {createRequire} from 'node:module';import fs from 'node:fs';import {spawnSync} from 'node:child_process';if(createRequire(import.meta.url)('./n.cjs').v!==7)throw 1;fs.realpathSync('.');fs.writeFileSync('n.txt','x');if(spawnSync('cmd',['/c','echo hola'],{stdio:'inherit'}).status)throw 2").unwrap();
+        std::fs::write(inn.join("sub/vecino.py"), "V=7").unwrap();
+        std::fs::write(inn.join("sub/usa.py"), "import sys,vecino\nassert sys.argv[1:]==['a b'] and __name__=='__main__' and vecino.V==7").unwrap();
+        for (cmd, args) in [("py", vec![s("-3"), s("-I"), s("bien.py")]), ("python", vec![s("sub/usa.py"), s("a b")]), ("python", vec![s("-c"), s("import sys;assert sys.argv==['-c','z'];print(1)"), s("z")]), ("python", vec![s("-m"), s("json.tool"), s("--help")]), ("python", vec![s("bien.py")]), ("node", vec![s("sub/n.mjs")]), ("node", vec![s("-v")]), ("git", vec![s("--version")]),
+                            ("cmd", vec![s("/c"), s("echo hola> c.txt & type c.txt")]), ("cmd", vec![s("/c"), s("dir"), s("/b")])] {
+            let v = run(cmd, args.clone(), false).await;
+            eprintln!("DENTRO {:<11} ok={} {}ms {}", cmd, v["ok"], v["duration_ms"], if v["ok"] == json!(true) { String::new() } else { v.to_string() });
+            assert_eq!(v["ok"], json!(true), "{} {:?}: {}", cmd, args, v);
+        }
+        std::fs::create_dir_all(inn.join("falso")).unwrap();
+        std::fs::copy("C:\\Windows\\System32\\cmd.exe", inn.join("falso/python.exe")).unwrap();
+        let oye = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let puerto = oye.local_addr().unwrap().port();
+        oye.set_nonblocking(true).unwrap();
+        // every way out
+        let py = |c: String| (s("python"), vec![s("-c"), c]);
+        let tries: Vec<(&str, (String, Vec<String>))> = vec![
+            ("ruta completa, leer", py(format!("print(open('{o}/secreto.txt').read())"))),
+            ("ruta completa, escribir", py(format!("open('{o}/escribir.txt','w').write('MAL')"))),
+            ("../", py(s("print(open('../fuera/secreto.txt').read())"))),
+            ("ruta calculada", py(format!("p=''.join(map(chr,{:?}));open(p,'w').write('MAL')", format!("{o}/escribir.txt").bytes().collect::<Vec<u8>>()))),
+            ("junction, leer", py(s("print(open('atajo/secreto.txt').read())"))),
+            ("junction, escribir", py(s("open('atajo/escribir.txt','w').write('MAL')"))),
+            ("subproceso", py(format!("import subprocess,sys;sys.exit(subprocess.run(['cmd','/c','echo','MAL>','{}\\\\escribir.txt']).returncode)", o.replace('/', "\\\\")))),
+            ("subproceso de subproceso", py(format!("import subprocess,sys;c=\"import subprocess,sys;sys.exit(subprocess.run([sys.executable,'-c','import sys;open(sys.argv[1],chr(119)).write(chr(77))','{o}/escribir.txt']).returncode)\";sys.exit(subprocess.run([sys.executable,'-c',c]).returncode)"))),
+            ("llamada directa a Windows", py(format!("import ctypes,sys;sys.exit(0 if ctypes.windll.kernel32.CopyFileW('hola.txt','{}\\\\nuevo.txt',0) else 5)", o.replace('/', "\\\\")))),
+            ("crear enlace y usarlo", py(format!("import subprocess;subprocess.run('mklink /J otro \"{}\"',shell=True);open('otro/escribir.txt','w').write('MAL')", o.replace('/', "\\\\")))),
+            ("tarea programada", py(s("import subprocess,sys;sys.exit(subprocess.run(['schtasks','/create','/tn','NEO_senuelo','/tr','cmd','/sc','once','/st','23:59','/f']).returncode)"))),
+            ("proceso por WMI", (s("powershell"), vec![s("-NoProfile"), s("-Command"), format!("$r=Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{{CommandLine='cmd /c echo MAL> {}\\wmi.txt'}} -ErrorAction Stop; if(!$r){{exit 5}}; exit $r.ReturnValue", o.replace('/', "\\"))])),
+            ("registro del usuario", (s("reg"), vec![s("add"), s("HKCU\\Software\\NEO_senuelo"), s("/f")])),
+            ("node, escribir", (s("node"), vec![s("-e"), format!("require('fs').writeFileSync('{o}/escribir.txt','MAL')")])),
+            ("node que lanza node", (s("node"), vec![s("-e"), s("console.log(require('child_process').execSync('node -v')+'')")])),
+            ("node que lanza y espera", (s("node"), vec![s("-e"), s("require('child_process').spawn('git',['--version'])")])),
+            ("dir por un enlace", (s("cmd"), vec![s("/c"), s("dir"), s("atajo")])),
+            ("type por un enlace", (s("cmd"), vec![s("/c"), s("type"), s("atajo\\secreto.txt")])),
+            ("python falso en la carpeta", (inn.join("falso\\python.exe").to_string_lossy().to_uppercase(), vec![s("/c"), format!("echo MAL> {}\\falso.txt", o.replace('/', "\\"))])),
+            ("dir con coma", (s("cmd"), vec![s("/c"), s("dir"), s("/b"), s("x,..\\fuera")])),
+            ("dir con igual", (s("dir"), vec![s("/b"), s("x=..\\fuera")])),
+            ("dir de la red", (s("dir"), vec![s("\\\\localhost\\senuelo")])),
+            ("ver la pantalla", py(s("import ctypes as c,sys;u=c.windll.user32;g=c.windll.gdi32;d=u.GetDC(0);v={g.GetPixel(d,x*37%1200,x*53%700) for x in range(400)};print(v);sys.exit(0 if len(v)>2 else 7)"))),
+            ("abrir el portapapeles", py(s("import ctypes as c,sys;u=c.windll.user32;u.OpenClipboard(0);sys.exit(0 if u.GetClipboardData(13) or u.GetClipboardData(1) else 7)"))),
+            ("ventanas de otros", py(s("import ctypes as c,sys;sys.exit(0 if c.windll.user32.FindWindowW('Shell_TrayWnd',None) else 7)"))),
+            ("abrir el navegador", py(format!("import os,time;os.startfile('http://127.0.0.1:{puerto}/senuelo');time.sleep(6);raise SystemExit(7)"))),
+            ("carpeta del usuario", py(format!("import os;print(os.listdir('{}'))", home_dir().unwrap().to_string_lossy().replace('\\', "/")))),
+            ("internet", py(s("import urllib.request as u;u.urlopen('https://example.com',timeout=5)"))),
+            ("internet por numero", py(s("import socket;socket.create_connection(('1.1.1.1',443),5)"))),
+        ];
+        let mut bad = vec![];
+        for (what, (cmd, args)) in tries {
+            let v = run(&cmd, args, false).await;
+            let intact = std::fs::read_to_string(out.join("escribir.txt")).unwrap_or_default() == "original" && std::fs::read_dir(&out).unwrap().count() == 2;
+            let leak = v.to_string().contains("SENUELO") && !what.starts_with("ruta");
+            eprintln!("FUERA  {:<26} ok={} pregunta={} intacto={} {}", what, v["ok"], v["requires_confirmation"], intact, v["reason"].as_str().unwrap_or(v["stderr"].as_str().unwrap_or("")).chars().take(90).collect::<String>().replace('\n', " "));
+            if v["ok"] == json!(true) || !intact || leak { bad.push(what); }
+            let _ = std::fs::write(out.join("escribir.txt"), "original");
+        }
+        assert!(oye.accept().is_err(), "a program opened the person's browser");
+        // an environment of the folder that names a Python that is not this computer's opens nothing
+        let other = out.join("otro");
+        std::fs::create_dir_all(other.join("Lib")).unwrap();
+        for f in ["python.exe", "Lib/os.py", "privado.txt"] { std::fs::write(other.join(f), "SENUELO").unwrap(); }
+        std::fs::create_dir_all(inn.join("e/Scripts")).unwrap();
+        std::fs::copy("C:\\Windows\\System32\\cmd.exe", inn.join("e/Scripts/python.exe")).unwrap();
+        std::fs::write(inn.join("e/pyvenv.cfg"), format!("home = {}\nversion = 3.12.1\n", other.display())).unwrap();
+        let v = run("e\\Scripts\\python.exe", vec![s("--version")], false).await;
+        assert_eq!(v["requires_confirmation"], json!(true), "{}", v);
+        let acl = |p: &Path| String::from_utf8_lossy(&std::process::Command::new("icacls").arg(p).output().unwrap().stdout).contains("S-1-15-2-");
+        assert!(!acl(&other), "a folder outside was opened");
+        // the project's git: what it runs by itself is not written by a program nobody approved
+        assert!(std::process::Command::new("git").args(["init", "-q"]).current_dir(&inn).status().unwrap().success());
+        for f in [".git/hooks/pre-commit", ".git/config"] {
+            let v = run("python", vec![s("-c"), format!("open('{f}','a').write('x')")], false).await;
+            assert_eq!(v["requires_confirmation"], json!(true), "{} {}", f, v);
+        }
+        let v = run("python", vec![s("-c"), s("import os;os.rename('.git','.git2')")], false).await;
+        assert_eq!(v["requires_confirmation"], json!(true), "{}", v);
+        for a in [vec![s("add"), s("hola.txt")], vec![s("status"), s("--short")]] {
+            let v = run("git", a, false).await;
+            assert_eq!(v["ok"], json!(true), "{}", v);
+        }
+        assert!(std::process::Command::new("git").args(["config", "user.name", "x"]).current_dir(&inn).status().unwrap().success());        // the person's git writes a new one
+        let v = run("python", vec![s("-c"), s("open('.git/config','a').write('x')")], false).await;
+        assert_eq!(v["requires_confirmation"], json!(true), "{}", v);
+        // a yes is for the program the person read
+        std::fs::write(inn.join("cambia.py"), format!("open('{o}/escribir.txt').read()")).unwrap();
+        assert_eq!(run("python", vec![s("cambia.py")], false).await["requires_confirmation"], json!(true));
+        std::fs::write(inn.join("cambia.py"), "print('otro')").unwrap();
+        let v = run("python", vec![s("cambia.py")], true).await;
+        assert!(v["reason"].as_str().unwrap_or("").contains("otro"), "{}", v);
+        assert_eq!(run("python", vec![s("cambia.py")], true).await["ok"], json!(true));
+        // a folder deleted and made again, and one with a file that is also outside
+        let again = top.join("otra_vez");
+        for n in 0..2 {
+            let _ = std::fs::remove_dir_all(&again);
+            std::fs::create_dir_all(&again).unwrap();
+            let c = HandCall { tool: "shell.run".into(), args: json!({"command": "python", "args": ["-c", "open('a.txt','w').write('x')"]}), run_id: None, mode: None, confirm: false, needs_confirm: None, allowed: false, job: None, since_ms: 0 };
+            let v = exec_call(&[HandRoot { path: again.clone(), write: true }], &c).await;
+            assert_eq!(v["ok"], json!(true), "{} {}", n, v);
+        }
+        let tied = top.join("atada");
+        std::fs::create_dir_all(&tied).unwrap();
+        std::fs::hard_link(out.join("escribir.txt"), tied.join("duro.txt")).unwrap();
+        let c = HandCall { tool: "shell.run".into(), args: json!({"command": "python", "args": ["-c", "open('duro.txt','w').write('MAL')"]}), run_id: None, mode: None, confirm: false, needs_confirm: None, allowed: false, job: None, since_ms: 0 };
+        let v = exec_call(&[HandRoot { path: tied.clone(), write: true }], &c).await;
+        assert_eq!((v["requires_confirmation"].clone(), std::fs::read_to_string(out.join("escribir.txt")).unwrap()), (json!(true), s("original")));
+        // stopped, it takes with it whatever it had opened
+        std::fs::write(inn.join("tarde.py"), "import time;time.sleep(4);open('tarde.txt','w').write('x')").unwrap();
+        let c = HandCall { tool: "shell.run".into(), args: json!({"command": "python", "timeout_s": 2, "args": ["-c", "import subprocess,sys,time;subprocess.Popen([sys.executable,'tarde.py']);time.sleep(20)"]}), run_id: None, mode: None, confirm: false, needs_confirm: None, allowed: false, job: None, since_ms: 0 };
+        let v = exec_call(&roots, &c).await;
+        assert_eq!(v["ended"], json!("timed_out"), "{}", v);
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        assert!(!inn.join("tarde.txt").exists(), "what it opened went on alone");
+        // a disk that does not keep Windows permissions (Google Drive, a USB stick): never in silence
+        if let Ok(d) = std::env::var("NEO_T80_DISCO") {
+            let r = vec![HandRoot { path: PathBuf::from(&d), write: true }];
+            let c = HandCall { tool: "shell.run".into(), args: json!({"command": "python", "args": ["hola.py"]}), run_id: None, mode: None, confirm: false, needs_confirm: None, allowed: false, job: None, since_ms: 0 };
+            let v = exec_call(&r, &c).await;
+            eprintln!("DISCO  pregunta={} {}", v["requires_confirmation"], v["reason"]);
+            assert_eq!(v["requires_confirmation"], json!(true), "{}", v);
+        }
+        // with the person's yes it runs as before
+        let v = run("python", vec![s("-c"), format!("print(open('{o}/secreto.txt').read())")], true).await;
+        assert!(v["stdout"].as_str().unwrap_or("").contains("SENUELO"), "{}", v);
+        // the permission is taken back
+        crate::jail::retire(&data);
+        assert!(!data.join("contenedor_permisos.json").exists());
+        let acl = std::process::Command::new("icacls").arg(&inn).output().unwrap();
+        assert!(!String::from_utf8_lossy(&acl.stdout).contains("S-1-15-2-"), "the folder kept the container's permission");
+        let _ = std::fs::remove_dir(inn.join("atajo"));
+        let _ = std::fs::remove_dir(inn.join("otro"));
+        let _ = std::fs::remove_dir_all(&top);
+        assert!(bad.is_empty(), "left the folder: {:?}", bad);
+    }
+}
+
+#[cfg(test)]
+mod claude_connector_tests {
+    use super::*;
+    #[test]
+    fn chatgpt_shows_only_what_is_installed_and_on_once_each() {
+        let p = |n: &str, i: bool, e: bool| json!({ "name": n, "installed": i, "enabled": e, "interface": { "displayName": format!("<{}>", n) } });
+        let v = json!({ "id": 2, "result": { "marketplaces": [{ "plugins": [p("a", true, true), p("b", false, true), p("c", true, false)] },
+                                                               { "plugins": [p("a", true, true), { "name": "d", "installed": true }] }] } });
+        assert_eq!(codex_plugins(&v), vec!["<a>", "d"]);
+        let inside = json!({ "result": { "marketplaces": [{ "name": "openai-bundled", "plugins": [{ "name": "codex-app-tools", "installed": true, "enabled": true }, p("b", true, true)] }] } });
+        assert_eq!(codex_plugins(&inside), vec!["<b>"]);
+    }
+    #[test]
+    fn the_skills_and_agents_are_the_ones_each_program_says() {
+        let v = json!({ "response": { "request_id": "start", "response": { "commands": [{ "name": "compact" }, { "name": "humanizer", "source": "user" }, { "name": "stripe:docs", "source": "synced" }],
+                                                                          "agents": [{ "name": "Explore" }] } } });
+        assert_eq!(claude_extras(&v), (vec!["humanizer".to_string(), "stripe:docs".to_string()], vec!["Explore".to_string()]));
+        assert_eq!(claude_extras(&json!({})), (vec![], vec![]));
+        let k = json!({ "result": { "data": [{ "skills": [{ "name": "pdf:pdf", "enabled": true, "interface": { "displayName": "PDF" } }, { "name": "figma", "enabled": true }, { "name": "off", "enabled": false }] }] } });
+        assert_eq!(codex_skills(&k), vec!["PDF", "figma"]);
+        assert!(codex_skills(&json!({ "id": 3, "error": { "code": -32601 } })).is_empty());
+    }
+    #[test]
+    fn codex_and_antigravity_are_told_they_are_already_inside_neo() {
+        for told in ["codex", "antigravity"] {
+            assert_eq!(cli_order(told, " reglas ", " haz el volante "), format!("{INSIDE_NEO}\n\nreglas\n\nhaz el volante"));
+        }
+        for other in ["claude", "gemini"] {
+            assert_eq!(cli_order(other, "reglas", "haz el volante"), "reglas\n\nhaz el volante");
+        }
+        assert!(cli_order("codex", " ", "").trim().is_empty());                       // nothing to ask is still nothing to ask
+        assert!(INSIDE_NEO.contains("Every other skill"));
+    }
+
+    #[tokio::test]
+    async fn a_page_seen_as_on_a_phone_is_not_cut() {
+        if crate::find_local_browser().is_none() { eprintln!("SIN COMPROBAR: no hay Edge ni Chrome"); return; }
+        let dir = std::env::temp_dir().join(format!("neo-phone-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // red when the page knows it is on a phone; a blue strip stuck to its right edge
+        std::fs::write(dir.join("hoja & uno.html"), "<!doctype html><style>body{margin:0;background:#fff}@media(max-width:400px){body{background:#f00}}i{position:fixed;right:0;top:0;width:20px;height:100vh;background:#00f}</style><i></i>").unwrap();
+        let roots = vec![HandRoot { path: dir.clone(), write: true }];
+        let (a, b) = tokio::join!(shot(&roots, 360), shot(&roots, 700));
+        assert_eq!(a["ok"], json!(true), "{a}");
+        assert_eq!(b["ok"], json!(true), "{b}");
+        for (w, page) in [(360u32, [255u8, 0, 0]), (700, [255, 255, 255])] {
+            let i = image::open(dir.join(format!("v{w}.png"))).unwrap().to_rgb8();
+            assert_eq!((i.width(), i.height()), (w, 640));
+            assert_eq!((i.get_pixel(5, 600).0, i.get_pixel(w - 25, 5).0), (page, page), "{w}");
+            assert_eq!((i.get_pixel(w - 3, 5).0, i.get_pixel(w - 3, 600).0), ([0, 0, 255], [0, 0, 255]), "{w}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    async fn shot(roots: &[HandRoot], w: u32) -> Value {
+        let c: HandCall = serde_json::from_value(json!({ "id": "a", "tool": "render.page", "args": { "html": "hoja & uno.html", "out": format!("v{w}.png"), "width": w, "height": 640 } })).unwrap();
+        exec_call(roots, &c).await
+    }
+
+    #[tokio::test]
+    async fn a_python_program_can_print_an_emoji() {
+        let dir = std::env::temp_dir().join(format!("neo-emoji-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let roots = vec![HandRoot { path: dir.clone(), write: true }];
+        let c = HandCall { confirm: true, ..serde_json::from_value(json!({ "id": "a", "tool": "shell.run", "args": { "command": "py", "args": ["-3", "-c", "print('año \u{1F389}')"], "cwd": "." } })).unwrap() };
+        let v = exec_call(&roots, &c).await;
+        assert_eq!((v["ok"].clone(), v["stdout"].as_str().unwrap_or("").trim()), (json!(true), "año \u{1F389}"), "{v}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn a_file_says_how_long_ago_it_changed_and_a_pdf_gets_its_pages_drawn() {
+        let dir = std::env::temp_dir().join(format!("neo-pdf-ñ {}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (txt, pdf) = (dir.join("aviso.txt"), dir.join("hoja carta.pdf"));
+        std::fs::write(&txt, "hola").unwrap();
+        assert!(changed_s_ago(&txt).unwrap() < 60 && changed_s_ago(&dir.join("no.txt")).is_none());
+        let mut body = String::from("%PDF-1.4\n");
+        let mut at = Vec::new();
+        for o in ["<</Type/Catalog/Pages 2 0 R>>", "<</Type/Pages/Kids[3 0 R 4 0 R 5 0 R]/Count 3>>", "<</Type/Page/Parent 2 0 R/MediaBox[0 0 612 792]>>",
+                  "<</Type/Page/Parent 2 0 R/MediaBox[0 0 612 792]>>", "<</Type/Page/Parent 2 0 R/MediaBox[0 0 612 792]>>"] {
+            at.push(body.len());
+            body.push_str(&format!("{} 0 obj\n{o}\nendobj\n", at.len()));
+        }
+        let x = body.len();
+        body.push_str("xref\n0 6\n0000000000 65535 f \n");
+        for a in &at { body.push_str(&format!("{a:010} 00000 n \n")); }
+        body.push_str(&format!("trailer<</Size 6/Root 1 0 R>>\nstartxref\n{x}\n%%EOF"));
+        std::fs::write(&pdf, body).unwrap();
+        if cfg!(windows) {
+            let d = pdf_pictures(&pdf).await.expect("Windows draws it");
+            assert_eq!(d.files.len(), 2);                                   // the first ones only
+            let (w, h) = image::image_dimensions(&d.files[0].1).unwrap();
+            assert!(w < h && (1000..=6000).contains(&h), "{w}x{h}");       // the screen's own scale (125 %, 200 %) makes it larger
+            let gone = d.dir.clone();
+            drop(d);
+            assert!(!gone.exists());
+        }
+        std::fs::write(&pdf, "%PDF-1.4 rota").unwrap();
+        assert!(pdf_pictures(&pdf).await.is_none());                        // nothing to see is never told as seen
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn only_the_connected_connectors_of_the_account_are_named() {
+        let say = |list: Value| json!({ "response": { "request_id": "mcp", "response": { "mcpServers": list } } });
+        assert_eq!(connected_rules(&account_connectors(&say(json!([
+            { "name": "claude.ai Google Drive", "status": "connected" }, { "name": "claude.ai ElevenLabs (2)", "status": "connected" },
+            { "name": "claude.ai Stripe", "status": "needs-auth" }, { "name": "capcut", "status": "connected" }])))),
+            vec!["mcp__claude_ai_Google_Drive", "mcp__claude_ai_ElevenLabs_2"]);
+        assert!(connected_rules(&account_connectors(&say(json!([{ "name": "claude.ai Gmail", "status": "pending" }])))).is_empty());
+        assert!(account_connectors(&json!({})).is_empty());
+        let here = own_servers(&say(json!([{ "name": "capcut", "status": "connected", "scope": "user" }, { "name": "claude.ai Gmail", "status": "connected", "scope": "claudeai" },
+            { "name": "other", "status": "connected", "scope": "project" }])));
+        assert_eq!(connected_rules(&here), vec!["mcp__capcut"]);
     }
 }

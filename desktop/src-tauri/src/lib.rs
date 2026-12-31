@@ -8,6 +8,7 @@
 //! 4. Native System Tray (`tray-icon`) and Single Instance (`tauri-plugin-single-instance`), zero background zombie processes on exit.
 
 pub mod browser;
+pub mod jail;    // T-80 · lo que nadie aprobó corre dentro de la carpeta: lo impone Windows
 mod hands;       // bloque 11 · las manos locales del bucle «cerebro en servidor ↔ manos en Rust»
 pub mod pc_guard;   // F34 · the person's own mouse or keyboard stops NEO at once
 pub mod pc_uia;     // F34 · the controls of the window in front, by name (UI Automation)
@@ -95,6 +96,8 @@ pub fn clean_display_path(path: &Path) -> String {
 }
 
 static ACTIVE_LOCAL_TASKS: AtomicUsize = AtomicUsize::new(0);
+/// The main window was closed with an app still open in its own: NEO works for it out of sight, and leaves with the last of them.
+static HIDDEN_FOR_APP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static OAUTH_STATE_SEQ: AtomicUsize = AtomicUsize::new(0);
 
 pub struct PendingOAuthEntry {
@@ -182,14 +185,6 @@ pub struct DetectedTool {
     pub url: Option<String>,
     #[serde(default)]
     pub replaces_cloud: Vec<String>,
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-pub struct LocalCommandRequest {
-    pub command: String,
-    pub args: Option<Vec<String>>,
-    pub cwd: Option<String>,
-    pub confirm_external: Option<bool>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -593,7 +588,11 @@ fn grant_local_pc_permission(
 #[tauri::command]
 fn revoke_local_pc_permission(app: AppHandle) -> Result<LocalPcPermissionState, String> {
     let path = permission_file_path_checked(&app)?;
-    write_permission_at(&path, false, None, None)
+    let done = write_permission_at(&path, false, None, None)?;
+    if let Some(dir) = path.parent().map(|d| d.to_path_buf()) {
+        std::thread::spawn(move || jail::retire(&dir));                 // T-80: the folders NEO opened to its containers are closed again
+    }
+    Ok(done)
 }
 
 #[tauri::command]
@@ -985,106 +984,6 @@ async fn detect_cli_tool(bins: &[&str], arg: &str) -> Value {
     })
 }
 
-#[tauri::command]
-async fn execute_local_command(
-    app: AppHandle,
-    state: State<'_, DesktopState>,
-    req: LocalCommandRequest,
-) -> Result<Value, String> {
-    let raw_cmd = req.command.trim();
-    if raw_cmd.is_empty() {
-        return Err("Command cannot be empty".to_string());
-    }
-    let perm = read_local_pc_permission(&app);
-    if !perm.granted {
-        return Err("Local PC permission has not been granted yet. Enable it in Connections (Local Mode).".to_string());
-    }
-    let args = req.args.clone().unwrap_or_default();
-    let full_cmd = normalize_command_string(raw_cmd, &args);
-    if let Some(reason) = check_destructive_command(raw_cmd, &args) {
-        return Err(format!("Blocked destructive command pattern: {}", reason));
-    }
-    if let Some(reason) = command_requires_confirmation(raw_cmd, &args) {
-        if !req.confirm_external.unwrap_or(false) {
-            return Ok(json!({
-                "ok": false,
-                "executed": false,
-                "requires_confirmation": true,
-                "reason": reason,
-                "command": full_cmd,
-            }));
-        }
-    }
-
-    let cwd_dir: Option<PathBuf> = if let Some(ref c) = req.cwd {
-        let p = PathBuf::from(c.trim());
-        if !p.is_dir() {
-            return Err(format!("Working directory does not exist: {}", c));
-        }
-        Some(p)
-    } else {
-        state
-            .workspace_dir
-            .lock()
-            .ok()
-            .and_then(|g| g.clone())
-            .or_else(|| {
-                perm.workspace_dir
-                    .as_deref()
-                    .map(PathBuf::from)
-                    .filter(|p| p.is_dir())
-            })
-    };
-
-    ACTIVE_LOCAL_TASKS.fetch_add(1, Ordering::SeqCst);
-    let mut cmd = if args.is_empty() && raw_cmd.contains(char::is_whitespace) {
-        #[cfg(windows)]
-        {
-            let mut c = tokio::process::Command::new("cmd");
-            c.args(["/C", raw_cmd]);
-            c
-        }
-        #[cfg(not(windows))]
-        {
-            let mut c = tokio::process::Command::new("sh");
-            c.args(["-c", raw_cmd]);
-            c
-        }
-    } else {
-        let mut c = tokio::process::Command::new(raw_cmd);
-        if !args.is_empty() {
-            c.args(&args);
-        }
-        c
-    };
-    if let Some(dir) = cwd_dir {
-        cmd.current_dir(dir);
-    }
-    #[cfg(windows)]
-    {
-        cmd.creation_flags(0x08000000);
-    }
-
-    let out_res = tokio::time::timeout(Duration::from_secs(120), cmd.output()).await;
-    ACTIVE_LOCAL_TASKS.fetch_sub(1, Ordering::SeqCst);
-
-    let output = out_res
-        .map_err(|_| "Local command timed out after 120s".to_string())?
-        .map_err(|e| format!("Failed to run local command: {}", e))?;
-
-    let stdout: String = String::from_utf8_lossy(&output.stdout).chars().take(16000).collect();
-    let stderr: String = String::from_utf8_lossy(&output.stderr).chars().take(8000).collect();
-    Ok(json!({
-        "ok": output.status.success(),
-        "executed": true,
-        "requires_confirmation": false,
-        "exit_code": output.status.code(),
-        "stdout": stdout,
-        "stderr": stderr,
-        "command": full_cmd,
-    }))
-}
-
 fn mask_secret(raw: &str) -> String {
     let trimmed = raw.trim();
     let chars: Vec<char> = trimmed.chars().collect();
@@ -1165,13 +1064,9 @@ fn find_in_path(bins: &[&str]) -> Option<PathBuf> {
     let path_var = std::env::var_os("PATH")?;
     for dir in std::env::split_paths(&path_var) {
         for &bin in bins {
-            let direct = dir.join(bin);
-            if direct.is_file() {
-                return Some(direct);
-            }
             #[cfg(windows)]
             {
-                if Path::new(bin).extension().is_none() {
+                if Path::new(bin).extension().is_none() {                 // before the bare name: npm also brings one for Linux
                     for ext in ["exe", "cmd", "bat"] {
                         let cand = dir.join(format!("{}.{}", bin, ext));
                         if cand.is_file() {
@@ -1179,6 +1074,10 @@ fn find_in_path(bins: &[&str]) -> Option<PathBuf> {
                         }
                     }
                 }
+            }
+            let direct = dir.join(bin);
+            if direct.is_file() {
+                return Some(direct);
             }
         }
     }
@@ -2021,6 +1920,7 @@ async fn probe_local_compute(app: AppHandle, state: State<'_, DesktopState>) -> 
         },
         "detected_tools": detected_tools,
         "render": { "ready": find_local_browser().is_some() },
+        "save_media": { "ready": true },                                      // T-50: fs.write takes «b64» (a picture or a voice made by the person's own account)
         "agent_browser": { "ready": cfg!(windows) && crate::hands::find_agent_browser().is_some() },
         "pc": { "ready": cfg!(windows) },                                     // F34: NEO's computer-use executor (pc.do)   // F17: the agents can drive the project's NEO Browser tab      // 17-dic: render.page can turn the folder's HTML/SVG into PNG or PDF
         "installed_tools": installed_tools_json,
@@ -2542,6 +2442,27 @@ async fn execute_local_model_step(req: LocalStepRequest) -> Result<Value, String
     res
 }
 
+/// T-46 · what the provider says this call used, for the person's own cap: tokens and, when it gives it, the real cost in dollars.
+/// Never the key nor the text. Null when the answer carries no usage.
+fn own_usage(body: &Value) -> Value {
+    let Some(u) = body.get("usage").filter(|u| u.is_object()) else {
+        return Value::Null;
+    };
+    let n = |ks: &[&str]| ks.iter().find_map(|k| u.pointer(k).and_then(|v| v.as_u64()));
+    let input = n(&["/input_tokens", "/prompt_tokens"]);
+    let mut output = n(&["/output_tokens", "/completion_tokens"]);
+    // some providers leave the thinking out of the completion and only show it in the total
+    if let (Some(i), Some(o), Some(t)) = (input, output, n(&["/total_tokens"])) {
+        output = Some(o.max(t.saturating_sub(i)));
+    }
+    json!({
+        "input_tokens": input,
+        "output_tokens": output,
+        "cached_tokens": n(&["/input_tokens_details/cached_tokens", "/prompt_tokens_details/cached_tokens"]),
+        "cost_usd": u.get("cost").and_then(|v| v.as_f64()),
+    })
+}
+
 async fn execute_local_model_step_inner(req: LocalStepRequest) -> Result<Value, String> {
     let pid = req.provider.trim().to_lowercase();
     // bloque 11: a signed-in local CLI used as the model (its own session on this computer; no key leaves it)
@@ -2647,14 +2568,17 @@ async fn execute_local_model_step_inner(req: LocalStepRequest) -> Result<Value, 
             "text": out.trim(),
             "provider": "claude_api",
             "model": model,
+            "usage": own_usage(&body),
         }));
     }
 
     // T19 · Single unified ChatGPT / Codex / OpenAI adapter calling `/v1/responses` without temperature, top_p, or max_tokens,
     // with automatic downward model fallback (T04) across `req.candidates` (`gpt-6.2-astra` -> `gpt-6.2-sol` -> `gpt-6-luna` -> `gpt-6.1-terra`).
     if pid == "chatgpt_oauth" || pid == "openai" || pid == "codex" || pid == "openai_api" {
+        let own_key = if pid == "openai_api" { read_keyring("openai_api") } else { None };
+        let session = own_key.is_none(); // the ChatGPT session answers: it is not spending of a key
         let key = if pid == "openai_api" {
-            read_keyring("openai_api").or_else(|| read_keyring("chatgpt_oauth"))
+            own_key.or_else(|| read_keyring("chatgpt_oauth"))
         } else {
             read_keyring("chatgpt_oauth").or_else(|| read_keyring(&pid))
         }
@@ -2728,6 +2652,8 @@ async fn execute_local_model_step_inner(req: LocalStepRequest) -> Result<Value, 
                     "provider": pid,
                     "model": m_try,
                     "fallback_applied": m_try != primary,
+                    "usage": own_usage(&body),
+                    "session": session,
                 }));
             }
             last_err = format!("OpenAI /v1/responses HTTP {} for {}: {}", status, m_try, body);
@@ -2764,6 +2690,8 @@ async fn execute_local_model_step_inner(req: LocalStepRequest) -> Result<Value, 
                     "provider": pid,
                     "model": primary,
                     "fallback_applied": false,
+                    "usage": own_usage(&chat_body),
+                    "session": session,
                 }));
             }
         }
@@ -2850,6 +2778,7 @@ async fn execute_local_model_step_inner(req: LocalStepRequest) -> Result<Value, 
         "text": text,
         "provider": pid,
         "model": model,
+        "usage": own_usage(&body),
     }))
 }
 
@@ -3575,8 +3504,6 @@ async fn run_official_cli_bridge(
         });
     };
 
-    args.extend(crate::hands::trust_args(&bridge_id, &bin_path).await);
-
     let cwd_dir: Option<PathBuf> = if let Some(ref c) = cwd {
         let trimmed = c.trim();
         if trimmed.is_empty() {
@@ -3601,6 +3528,7 @@ async fn run_official_cli_bridge(
                     .filter(|p| p.is_dir())
             })
     };
+    args.extend(crate::hands::trust_args(&bridge_id, &bin_path).await);
 
     ACTIVE_LOCAL_TASKS.fetch_add(1, Ordering::SeqCst);
     let mut cmd = build_tokio_process_command(&bin_path, &args);
@@ -4433,7 +4361,21 @@ async fn install_app_update_and_relaunch(app: AppHandle) -> Result<bool, String>
     }
 }
 
+fn tell_still_working(app: &AppHandle) {
+    #[cfg(desktop)]
+    {
+        use tauri_plugin_notification::NotificationExt;
+        let _ = app
+            .notification()
+            .builder()
+            .title("NEO sigue trabajando en segundo plano")
+            .body("Minimizado a la bandeja del sistema mientras termina tu tarea local.")
+            .show();
+    }
+}
+
 fn show_main_window(app: &AppHandle) {
+    HIDDEN_FOR_APP.store(false, Ordering::SeqCst);
     if let Some(w) = app.get_webview_window("main") {
         let _ = w.show();
         let _ = w.unminimize();
@@ -4617,21 +4559,25 @@ pub fn run() {
             Ok(())
         })
         .on_window_event(|window, event| {
+            let of_app = |l: &str| l.starts_with("alone-") || l.starts_with("app-");
+            let apps_open = || window.app_handle().webview_windows().keys().any(|l| of_app(l) && l != window.label());
+            if matches!(event, WindowEvent::Destroyed) && of_app(window.label()) && !apps_open() && HIDDEN_FOR_APP.swap(false, Ordering::SeqCst) {
+                let app = window.app_handle();
+                if ACTIVE_LOCAL_TASKS.load(Ordering::SeqCst) > 0 || app.state::<DesktopState>().busy.load(Ordering::SeqCst) {      // busy: also between two steps of a job
+                    tell_still_working(app);
+                } else {
+                    app.exit(0);
+                }
+            }
             if let WindowEvent::CloseRequested { api, .. } = event {
-                if ACTIVE_LOCAL_TASKS.load(Ordering::SeqCst) > 0 {
+                if window.label() == "main" && ACTIVE_LOCAL_TASKS.load(Ordering::SeqCst) > 0 {      // an app's own window just closes
                     api.prevent_close();
                     let _ = window.hide();
-                    #[cfg(desktop)]
-                    {
-                        use tauri_plugin_notification::NotificationExt;
-                        let _ = window
-                            .app_handle()
-                            .notification()
-                            .builder()
-                            .title("NEO sigue trabajando en segundo plano")
-                            .body("Minimizado a la bandeja del sistema mientras termina tu tarea local.")
-                            .show();
-                    }
+                    tell_still_working(window.app_handle());
+                } else if window.label() == "main" && apps_open() {
+                    api.prevent_close();
+                    HIDDEN_FOR_APP.store(true, Ordering::SeqCst);
+                    let _ = window.hide();
                 }
             }
         })
@@ -4646,7 +4592,6 @@ pub fn run() {
             open_external_url,
             prepare_browser_oauth,
             complete_browser_oauth,
-            execute_local_command,
             probe_local_compute,
             execute_local_model_step,
             pick_project_folder,
@@ -4677,10 +4622,12 @@ pub fn run() {
             hands::cli_cu_turn,
             hands::hands_pick_folder,
             hands::hands_roots,
+            hands::hands_included,
             desktop_set_busy,
             hands::set_local_pc_access,
             browser::app_profile,
             apps_window::app_window_open,
+            apps_window::app_window_alone,
             apps_window::app_window_refresh,
             ollama_cu_turn,
             browser::browser_tab_open,
@@ -4700,6 +4647,17 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_own_usage_reads_every_provider_and_invents_nothing() {
+        let a = own_usage(&json!({"usage": {"input_tokens": 100, "output_tokens": 20}}));
+        assert_eq!((a["input_tokens"].as_u64(), a["output_tokens"].as_u64(), a["cost_usd"].is_null()), (Some(100), Some(20), true));
+        let g = own_usage(&json!({"usage": {"prompt_tokens": 100, "completion_tokens": 20, "total_tokens": 180}}));
+        assert_eq!(g["output_tokens"].as_u64(), Some(80));
+        let r = own_usage(&json!({"usage": {"prompt_tokens": 5, "completion_tokens": 1, "cost": 0.0123}}));
+        assert_eq!(r["cost_usd"].as_f64(), Some(0.0123));
+        assert!(own_usage(&json!({"id": "x"})).is_null());
+    }
 
     #[test]
     fn test_ollama_context_holds_the_whole_prompt() {

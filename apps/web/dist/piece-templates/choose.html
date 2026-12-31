@@ -13,30 +13,33 @@
   Self-contained: one file, no network, nothing external (system fonts), it works inside the stage's isolated frame.
   Every part the robot may glide to carries data-anchor: "title", "options", "option-<id>", "send".
   ONE answer reaches NEO as the person's words: parent.postMessage({neo:"answer", text: JSON.stringify({choice, likes, dislikes, note})}, "*").
+  T-42: it fits the room the Black Box has, without scrolling: each card shows its sample, its name, one sentence and «Choose this one»; colors, fonts and
+  the rest open as one step («Colors, fonts and details»), by tabs; on a phone the options go one at a time.
   Click a color, a font or a mood word to mark it: like, then dislike, then nothing. Keys: Enter or Space on a card chooses it.
 -->
 <style>
   :root { --accent: #E0732A; --accent2: #F0A05A; --bg: #FBF8F4; --card: #fff; --ink: #1B1713; --soft: #5B534B; --line: #E4DCD2; --ok: #2F8F5B; --no: #C2453B; }
   * { box-sizing: border-box; }
   html, body { margin: 0; background: var(--bg); color: var(--ink); font: 15px/1.5 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
-  body { padding: clamp(12px, 3vw, 24px); }
-  header { display: flex; flex-wrap: wrap; gap: 10px 16px; align-items: flex-end; justify-content: space-between; margin-bottom: 14px; }
+  body { height: 100dvh; overflow: hidden; padding: clamp(8px, 1.6vw, 20px); }
+  #app { height: 100%; display: flex; flex-direction: column; gap: 10px; }
+  header { display: flex; flex-wrap: wrap; gap: 10px 16px; align-items: flex-end; justify-content: space-between; flex-wrap: nowrap; }
   .slate { display: block; font: 600 11px/1.2 ui-monospace, Menlo, Consolas, monospace; letter-spacing: .14em; text-transform: uppercase; color: var(--accent); margin-bottom: 4px; }
-  h1 { margin: 0; font: 700 clamp(20px, 3.6vw, 28px)/1.15 Georgia, "Times New Roman", serif; letter-spacing: -.01em; }
+  h1 { margin: 0; font: 700 clamp(18px, 3vw, 26px)/1.15 Georgia, "Times New Roman", serif; letter-spacing: -.01em; }
   .tools { display: flex; gap: 8px; align-items: center; }
   .seg { display: inline-flex; border: 1px solid var(--line); border-radius: 999px; overflow: hidden; background: #fff; }
   .seg button { border: 0; background: transparent; padding: 8px 14px; font: inherit; font-size: 13px; cursor: pointer; color: var(--soft); }
   .seg button[aria-pressed="true"] { background: var(--ink); color: #fff; }
-  .opts { display: grid; gap: 16px; grid-template-columns: repeat(auto-fit, minmax(270px, 1fr)); align-items: start; }
+  .opts { flex: 1; min-height: 0; display: grid; gap: 14px; grid-template-columns: repeat(auto-fit, minmax(230px, 1fr)); grid-template-rows: minmax(0, 1fr); }
   .opts.one { grid-template-columns: minmax(0, 720px); justify-content: center; }
   .opts.one .opt:not(.cur) { display: none; }
-  .opt { background: var(--card); border: 2px solid var(--line); border-radius: 18px; overflow: hidden; display: flex; flex-direction: column; cursor: pointer;
+  .opt { background: var(--card); border: 2px solid var(--line); border-radius: 18px; overflow: hidden; display: flex; flex-direction: column; min-height: 0; cursor: pointer;
     transition: border-color .2s, box-shadow .2s, transform .2s; }
   .opt:hover { transform: translateY(-2px); }
   .opt.best { border-color: color-mix(in srgb, var(--accent) 60%, var(--line)); }
   .opt.picked { border-color: var(--accent); box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 25%, transparent); }
   .opt:focus-visible, button:focus-visible, textarea:focus-visible { outline: 3px solid var(--accent); outline-offset: 2px; }
-  .stage { aspect-ratio: 16 / 10; position: relative; overflow: hidden; background: #eee; border-bottom: 1px solid var(--line); }
+  .stage { flex: 1; min-height: 0; position: relative; overflow: hidden; background: #eee; border-bottom: 1px solid var(--line); }
   .stage .drawing { position: absolute; inset: 0; overflow: hidden; }
   .mock { position: absolute; inset: 0; display: grid; grid-template-rows: 14% 1fr 12%; }
   .mock .bar { display: flex; align-items: center; padding: 0 6%; gap: 6px; font-size: 10px; font-weight: 700; }
@@ -50,9 +53,9 @@
   .badge { position: absolute; top: 10px; left: 10px; background: var(--accent); color: #fff; font: 700 11px/1 system-ui; padding: 6px 10px; border-radius: 999px; z-index: 2; }
   .mark { position: absolute; top: 10px; right: 10px; background: var(--ink); color: #fff; font: 700 11px/1 system-ui; padding: 6px 10px; border-radius: 999px; z-index: 2; display: none; }
   .opt.picked .mark { display: block; }
-  .body { padding: 14px 16px 16px; display: flex; flex-direction: column; gap: 10px; flex: 1; }
-  .body h2 { margin: 0; font: 700 19px/1.2 Georgia, serif; }
-  .body p { margin: 0; }
+  .body { flex: none; padding: 10px 14px 12px; display: flex; flex-direction: column; gap: 6px; }
+  .body h2 { margin: 0; font: 700 18px/1.2 Georgia, serif; }
+  .body p { margin: 0; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
   .why { color: var(--soft); font-size: 14px; }
   .row { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
   .lab { font: 600 10.5px/1 ui-monospace, Menlo, monospace; letter-spacing: .12em; text-transform: uppercase; color: var(--soft); margin-right: 4px; }
@@ -66,17 +69,39 @@
   .ref img { width: 78px; height: 58px; object-fit: cover; border-radius: 10px; border: 1px solid var(--line); display: block; margin-bottom: 3px; background: #f1ece5; }
   .ref .nm { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .ref.link { width: auto; border: 1px solid var(--line); border-radius: 10px; padding: 6px 9px; background: #fff; max-width: 100%; }
-  .pick { margin-top: auto; border: 0; border-radius: 12px; padding: 11px 14px; background: var(--ink); color: #fff; font: 700 14px system-ui; cursor: pointer; }
+  .acts { display: flex; flex-wrap: wrap; gap: 4px 10px; justify-content: center; }
+  .pick { flex: 1 1 100%; min-height: 40px; border: 0; border-radius: 12px; padding: 11px 14px; background: var(--ink); color: #fff; font: 700 14px system-ui; cursor: pointer; }
   .opt.picked .pick { background: var(--accent); }
-  .nav { display: none; gap: 8px; justify-content: center; margin-top: 12px; }
+  .more { border: 0; background: none; padding: 6px; font: inherit; font-size: 13px; color: var(--soft); cursor: pointer; }
+  .det { position: fixed; inset: 0; z-index: 5; display: flex; flex-direction: column; gap: 12px; padding: clamp(10px, 2vw, 22px); background: var(--bg); }
+  .det[hidden] { display: none; }
+  .det .top { display: flex; gap: 10px; align-items: center; }
+  .det .top h2 { margin: 0; flex: 1; min-width: 0; font: 700 19px/1.2 Georgia, serif; }
+  .det .top button { border: 1px solid var(--line); background: #fff; border-radius: 999px; min-height: 40px; padding: 6px 16px; font: inherit; cursor: pointer; }
+  .tabs { display: flex; flex-wrap: wrap; gap: 6px; }
+  .tabs button { border: 1px solid var(--line); background: #fff; border-radius: 999px; min-height: 36px; padding: 5px 12px; font: inherit; font-size: 13px; cursor: pointer; }
+  .tabs button[aria-selected="true"] { background: var(--ink); color: #fff; }
+  .tab { display: none; flex-direction: column; gap: 10px; } .tab.on { display: flex; } .tab p { margin: 0; } .idea { display: grid; gap: 8px; }
+  .det .chip { min-height: 40px; padding: 6px 14px; font-size: 14px; }
+  .nav { display: none; gap: 8px; justify-content: center; }
   .opts.one + .nav { display: flex; }
   .nav button { border: 1px solid var(--line); background: #fff; border-radius: 999px; padding: 8px 16px; font: inherit; cursor: pointer; }
-  footer { margin-top: 18px; display: grid; gap: 10px; max-width: 760px; }
-  footer label { font-size: 13px; color: var(--soft); }
-  footer textarea { width: 100%; min-height: 56px; border: 1px solid var(--line); border-radius: 12px; padding: 10px 12px; font: inherit; resize: vertical; background: #fff; }
-  .send { justify-self: start; border: 0; border-radius: 999px; padding: 12px 22px; background: var(--accent); color: #fff; font: 700 15px system-ui; cursor: pointer; }
+  footer { display: flex; align-items: center; gap: 8px 12px; }
+  footer label { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+  footer textarea { flex: 1; min-width: 0; height: 42px; border: 1px solid var(--line); border-radius: 12px; padding: 9px 12px; font: inherit; resize: none; background: #fff; }
+  .send { flex: none; border: 0; border-radius: 999px; min-height: 42px; padding: 8px 20px; background: var(--accent); color: #fff; font: 700 15px system-ui; cursor: pointer; }
   .send:disabled { opacity: .4; cursor: default; }
-  .status { font-size: 13px; color: var(--soft); min-height: 1.4em; }
+  .status { flex: none; font-size: 13px; color: var(--soft); } .status:empty { display: none; }
+  @media (max-width: 700px) {
+    #app { gap: 6px; } .slate, .seg, .status:not(.done) { display: none; } header { gap: 8px; } h1 { flex: 1; font-size: 17px; }
+    .opts { grid-template-columns: minmax(0, 1fr) !important; } .opt:not(.cur) { display: none; } .opt { border-radius: 14px; }
+    .nav { display: flex; position: absolute; top: 6px; right: 8px; } .nav button { min-width: 44px; min-height: 36px; padding: 0 10px; } header { padding-right: 104px; min-height: 36px; align-items: center; }
+    .body { padding: 6px 10px 8px; gap: 3px; } .body h2 { font-size: 16px; } .body p { -webkit-line-clamp: 1; font-size: 14px; }
+    .acts { flex-wrap: nowrap; } .pick { flex: 1 1 0; } .send { padding: 8px 14px; font-size: 14px; } .mock .foot { display: none; } .mock { grid-template-rows: 24px 1fr; }
+  }
+  footer textarea::placeholder { white-space: nowrap; }
+  @media (max-height: 460px) { .slate { display: none; } .acts { flex-wrap: nowrap; } .pick { flex: 1 1 0; } }
+  @media (max-height: 340px) { .det { gap: 6px; padding: 8px 10px; overflow-y: auto; } .det .top button, .det .chip, .tabs button { min-height: 34px; padding: 4px 11px; } .det .why { font-size: 12.5px; line-height: 1.35; } .mock .hero { padding: 4% 8%; gap: 4px; } .mock .hero span, .mock .hero em { display: none; } .body h2 { font-size: 15px; } }
   @media (prefers-reduced-motion: reduce) { * { transition: none !important; } }
 </style>
 </head>
@@ -108,10 +133,11 @@
   <div class="nav" id="nav"><button type="button" id="prev"></button><button type="button" id="next"></button></div>
   <footer>
     <label for="note" id="noteL"></label>
-    <textarea id="note" data-anchor="note"></textarea>
+    <textarea id="note" rows="1" data-anchor="note"></textarea>
     <button type="button" class="send" id="send" data-anchor="send" disabled></button>
     <div class="status" id="status" role="status" aria-live="polite"></div>
   </footer>
+  <section class="det" id="det" role="dialog" aria-modal="true" hidden></section>
 </div>
 <script>
 (function () {
@@ -119,17 +145,17 @@
   var es = String(D.lang || "en").toLowerCase().indexOf("es") === 0;
   var T = es ? { all: "Lado a lado", one: "Una a una", pick: "Elijo esta", picked: "Elegida", best: "Recomendada", chosen: "Tu elección", palette: "Colores", fonts: "Letras", mood: "Estilo",
                  refs: "Referencias", note: "Si quieres, cuéntame algo más (opcional)", send: "Enviar mi elección", sent: "Enviada. ¡Gracias!", need: "Elige una opción para enviar.",
-                 prev: "Anterior", next: "Siguiente", hint: "Toca un color, una letra o una palabra: me gusta, luego no me gusta, luego nada.", layout: "Composición" }
+                 prev: "Anterior", next: "Siguiente", hint: "Toca un color, una letra o una palabra: me gusta, luego no me gusta, luego nada.", layout: "Composición", more: "Colores, letras y detalles", back: "Volver", idea: "La idea" }
                : { all: "Side by side", one: "One at a time", pick: "Choose this one", picked: "Chosen", best: "Recommended", chosen: "Your choice", palette: "Colors", fonts: "Fonts", mood: "Mood",
                  refs: "References", note: "If you like, tell me more (optional)", send: "Send my choice", sent: "Sent. Thank you!", need: "Pick an option to send.",
-                 prev: "Previous", next: "Next", hint: "Tap a color, a font or a word: I like it, then I don't, then nothing.", layout: "Layout" };
+                 prev: "Previous", next: "Next", hint: "Tap a color, a font or a word: I like it, then I don't, then nothing.", layout: "Layout", more: "Colors, fonts and details", back: "Back", idea: "The idea" };
   var brand = D.brand || {}; if (/^#[0-9a-fA-F]{6}$/.test(brand.color || "")) document.documentElement.style.setProperty("--accent", brand.color);
   if (/^#[0-9a-fA-F]{6}$/.test(brand.color2 || "")) document.documentElement.style.setProperty("--accent2", brand.color2);
   document.documentElement.lang = es ? "es" : "en";
   var $ = function (id) { return document.getElementById(id); };
   $("slate").textContent = D.slate || brand.name || "NEO"; $("title").textContent = D.title || (es ? "Elige la dirección" : "Choose the direction");
-  document.title = $("title").textContent; $("vAll").textContent = T.all; $("vOne").textContent = T.one; $("noteL").textContent = T.note + " · " + T.hint;
-  $("send").textContent = T.send; $("prev").textContent = T.prev; $("next").textContent = T.next;
+  document.title = $("title").textContent; $("vAll").textContent = T.all; $("vOne").textContent = T.one; $("noteL").textContent = T.note; $("note").placeholder = T.note;
+  $("send").textContent = T.send; $("prev").textContent = "‹"; $("prev").setAttribute("aria-label", T.prev); $("next").textContent = "›"; $("next").setAttribute("aria-label", T.next);
   var opts = (D.options || []).slice(0, 3), picked = null, cur = 0, marks = {}, sent = false;
   function lum(h) { var m = /^#?([0-9a-f]{6})$/i.exec(h || ""); if (!m) return 1; var n = parseInt(m[1], 16), r = (n >> 16) & 255, g = (n >> 8) & 255, b = n & 255; return (0.299 * r + 0.587 * g + 0.114 * b) / 255; }
   function ink(bg) { return lum(bg) > 0.55 ? "#1B1713" : "#FFFFFF"; }
@@ -154,23 +180,36 @@
     c.addEventListener("click", function (ev) { ev.stopPropagation(); if (sent) return; var v = marks[key]; if (!v) marks[key] = "like"; else if (v === "like") marks[key] = "dislike"; else delete marks[key]; paint(); });
     paint(); c.__text = text; return c;
   }
+  function details(o, from) {
+    var h = $("det"), s = o.sample || {}, tabs = el("div", "tabs"), first = true; h.textContent = ""; tabs.setAttribute("role", "tablist");
+    var top = el("div", "top"), back = el("button", "", "‹ " + T.back); back.type = "button"; top.appendChild(back); top.appendChild(el("h2", "", o.title || "")); h.appendChild(top); h.appendChild(tabs); h.setAttribute("aria-label", o.title || "");
+    function shut() { h.hidden = true; from.focus(); }
+    back.addEventListener("click", shut); h.onkeydown = function (ev) { if (ev.key === "Escape") shut(); };
+    function tab(name, node) {
+      var x = el("button", "", name), t = el("div", "tab" + (first ? " on" : "")); x.type = "button"; x.setAttribute("role", "tab"); x.setAttribute("aria-selected", String(first)); first = false; t.appendChild(node);
+      if (node.className === "row") t.appendChild(el("p", "why", T.hint)); tabs.appendChild(x); h.appendChild(t);
+      x.addEventListener("click", function () { var a = tabs.children, b = h.querySelectorAll(".tab"); for (var i = 0; i < a.length; i++) { a[i].setAttribute("aria-selected", String(a[i] === x)); b[i].classList.toggle("on", b[i] === t); } });
+    }
+    if ((s.palette || []).length) { var r = el("div", "row"); r.className = "row"; s.palette.slice(0, 5).forEach(function (c) { r.appendChild(chip(o.id, "color", c, "color " + c, safeColor(c, "#ccc"))); }); tab(T.palette, r); }
+    if ((s.fonts || []).length) { var r2 = el("div", "row"); r2.className = "row"; s.fonts.slice(0, 3).forEach(function (f) { r2.appendChild(chip(o.id, "font", f, (es ? "letra " : "font ") + f, null, f)); }); tab(T.fonts, r2); }
+    if (s.mood) { var r3 = el("div", "row"); r3.className = "row"; String(s.mood).split(/[,;·]/).map(function (w) { return w.trim(); }).filter(Boolean).slice(0, 4).forEach(function (w) { r3.appendChild(chip(o.id, "mood", w, w)); }); tab(T.mood, r3); }
+    
+    var refs = (o.refs || []).slice(0, 3);
+    if (refs.length) { var box = el("div", "refs");
+      refs.forEach(function (x) { var link = /^https?:\/\//.test(x.source || ""); var n = el(link ? "a" : "div", "ref" + (x.src ? "" : " link")); if (link) { n.href = x.source; n.target = "_blank"; n.rel = "noopener noreferrer"; n.addEventListener("click", function (ev) { ev.stopPropagation(); }); }
+        if (x.src) { var im = new Image(); im.src = x.src; im.alt = x.title || ""; n.appendChild(im); } var nm = el("span", "nm", x.title || x.source || ""); n.appendChild(nm); box.appendChild(n); });
+      tab(T.refs, box); }
+    var idea = el("div", "idea"); [o.what, o.why, s.layout ? T.layout + ": " + s.layout : ""].forEach(function (x) { if (x) idea.appendChild(el("p", "", x)); }); tab(T.idea, idea);
+    h.hidden = false; back.focus();
+  }
   function card(o, i) {
     var a = el("section", "opt" + (String(o.id) === String(D.recommended) ? " best" : "")); a.tabIndex = 0; a.setAttribute("data-anchor", "option-" + o.id); a.setAttribute("data-id", o.id);
     var st = el("div", "stage");
     if (o.drawing) { var dr = el("div", "drawing"); dr.innerHTML = o.drawing; st.appendChild(dr); } else st.appendChild(mock(o));
     if (String(o.id) === String(D.recommended)) st.appendChild(el("span", "badge", T.best)); st.appendChild(el("span", "mark", T.chosen)); a.appendChild(st);
-    var b = el("div", "body"); b.appendChild(el("h2", "", o.title || "")); b.appendChild(el("p", "", o.what || "")); if (o.why) b.appendChild(el("p", "why", o.why));
-    var s = o.sample || {};
-    if ((s.palette || []).length) { var r = el("div", "row"); r.appendChild(el("span", "lab", T.palette)); s.palette.slice(0, 5).forEach(function (c) { r.appendChild(chip(o.id, "color", c, "color " + c, safeColor(c, "#ccc"))); }); b.appendChild(r); }
-    if ((s.fonts || []).length) { var r2 = el("div", "row"); r2.appendChild(el("span", "lab", T.fonts)); s.fonts.slice(0, 3).forEach(function (f) { r2.appendChild(chip(o.id, "font", f, (es ? "letra " : "font ") + f, null, f)); }); b.appendChild(r2); }
-    if (s.mood) { var r3 = el("div", "row"); r3.appendChild(el("span", "lab", T.mood)); String(s.mood).split(/[,;·]/).map(function (w) { return w.trim(); }).filter(Boolean).slice(0, 4).forEach(function (w) { r3.appendChild(chip(o.id, "mood", w, w)); }); b.appendChild(r3); }
-    if (s.layout) { var l = el("p", "why"); l.textContent = T.layout + ": " + s.layout; b.appendChild(l); }
-    var refs = (o.refs || []).slice(0, 3);
-    if (refs.length) { var rr = el("div", "row"); rr.appendChild(el("span", "lab", T.refs)); var box = el("div", "refs");
-      refs.forEach(function (x) { var link = /^https?:\/\//.test(x.source || ""); var n = el(link ? "a" : "div", "ref" + (x.src ? "" : " link")); if (link) { n.href = x.source; n.target = "_blank"; n.rel = "noopener noreferrer"; n.addEventListener("click", function (ev) { ev.stopPropagation(); }); }
-        if (x.src) { var im = new Image(); im.src = x.src; im.alt = x.title || ""; n.appendChild(im); } var nm = el("span", "nm", x.title || x.source || ""); n.appendChild(nm); box.appendChild(n); });
-      rr.appendChild(box); b.appendChild(rr); }
-    var pk = el("button", "pick", T.pick); pk.type = "button"; b.appendChild(pk); a.appendChild(b);
+    var b = el("div", "body"); b.appendChild(el("h2", "", o.title || "")); b.appendChild(el("p", "", o.what || ""));
+    var pk = el("button", "pick", T.pick); pk.type = "button"; var ac = el("div", "acts"), mo = el("button", "more", T.more + " ›"); mo.type = "button"; ac.appendChild(pk); ac.appendChild(mo); b.appendChild(ac); a.appendChild(b);
+    mo.addEventListener("click", function (ev) { ev.stopPropagation(); details(o, mo); });
     function choose() { if (sent) return; picked = o.id; sync(); }
     pk.addEventListener("click", function (ev) { ev.stopPropagation(); choose(); });
     a.addEventListener("click", choose); a.addEventListener("keydown", function (ev) { if ((ev.key === "Enter" || ev.key === " ") && ev.target === a) { ev.preventDefault(); choose(); } });
@@ -191,7 +230,7 @@
     var likes = [], dislikes = []; Object.keys(marks).forEach(function (k) { var txt = k.split("|").slice(2).join("|"); (marks[k] === "like" ? likes : dislikes).push(txt); });
     var msg = { choice: String(picked), likes: likes, dislikes: dislikes, note: $("note").value.trim() };
     try { parent.postMessage({ neo: "answer", text: JSON.stringify(msg) }, "*"); } catch (e) {}
-    sent = true; $("send").disabled = true; $("status").textContent = T.sent; document.getElementById("note").disabled = true;
+    sent = true; $("send").disabled = true; $("status").textContent = T.sent; $("status").classList.add("done"); $("note").hidden = true; document.getElementById("note").disabled = true;
   });
   sync();
 })();

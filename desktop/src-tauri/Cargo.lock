@@ -2454,7 +2454,7 @@ dependencies = [
 
 [[package]]
 name = "neo-desktop"
-version = "10.9.9"
+version = "10.9.10"
 dependencies = [
  "base64 0.22.1",
  "image",

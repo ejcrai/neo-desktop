@@ -1,6 +1,6 @@
 [package]
 name = "neo-desktop"
-version = "10.9.9"
+version = "10.9.10"
 description = "NEO Desktop — Arnés Local & Cloud (Tauri v2)"
 edition = "2021"
 
